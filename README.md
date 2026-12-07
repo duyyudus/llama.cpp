@@ -1,5 +1,8 @@
 # llama.cpp
 
+> [!NOTE]
+> **Fork optimizations (`opt/qwen4-35b-dual-ada-16gb`):** This branch adds native sparse/dense `Q8_0` MMA FlashAttention (`D=256, GQA=8`), range-mask QSA `lightning_indexer`, persistent per-GPU `kpool` tables (`I32` `SET_ROWS`), parallel `top_k_mask` and 2-pass sparse mask compaction, warp-per-row `Q8_0` MMVQ, producer-side `Q8_1` caching + Qwen4 CUDA kernel fusions, progressive CUDA graph chunking, unloaded-MTP split accounting, and zero-distribution lazy-grammar backend sampling (`-bs`). See [docs/fork-optimizations.md](docs/fork-optimizations.md) for full benchmarks (up to `114.5 t/s` with MTP / `83.7 t/s` without MTP at 196k context), VRAM fit, trade-offs, and verification.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
