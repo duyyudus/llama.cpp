@@ -928,6 +928,87 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int cpy_nb = 16;
+        constexpr int cpy_ne = cpy_nb / 4; // 4 half2 = 8 elements per thread
+
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        static_assert(J % QK8_0 == 0, "bad J");
+        static_assert((J/2) % cpy_ne == 0, "bad J");
+        GGML_UNUSED(indices);
+
+        const int chunks_per_row = D2 / cpy_ne;
+
+        auto load_step = [&] __device__ (const int n) {
+            const int stride_k = warp_size >> n;
+            if (stride_k == 0) {
+                return;
+            }
+
+            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+            const int stride_i = warp_size / stride_k;
+
+            if (k0_start == k0_stop) {
+                return;
+            }
+
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+
+                if (i0 + nwarps*stride_i > I && i >= I) {
+                    break;
+                }
+
+                const block_q8_0 * row_ptr = nullptr;
+                if constexpr (use_sparse) {
+                    const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                    if (index >= 0) {
+                        row_ptr = KV + int64_t(index)*stride_KV;
+                    }
+                } else if (!oob_check || i < i_sup) {
+                    if constexpr (KV_indirection) {
+                        const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                        row_ptr = KV + i_KV*stride_KV;
+                    } else {
+                        row_ptr = KV + int64_t(k_VKQ_0 + i)*stride_KV;
+                    }
+                }
+
+#pragma unroll
+                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    __align__(16) half2 vals[cpy_ne];
+                    if (row_ptr != nullptr) {
+                        dequantize_V_q8_0<half, 2*cpy_ne>(row_ptr, vals, int64_t(k) * (2*cpy_ne));
+                    } else {
+#pragma unroll
+                        for (int l = 0; l < cpy_ne; ++l) {
+                            vals[l] = make_half2(0.0f, 0.0f);
+                        }
+                    }
+
+                    half2 * dst;
+                    if constexpr (use_swizzle) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    } else {
+                        dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    }
+
+                    ggml_cuda_memcpy_1<cpy_nb>(dst, vals);
+                }
+            }
+        };
+        ggml_cuda_unroll<7>{}(load_step);
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -941,6 +1022,8 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
     }
@@ -1052,7 +1135,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        ggml_cuda_pool & pool, const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1469,7 +1552,7 @@ void launch_fattn(
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        ggml_cuda_flash_attn_ext_compact_mask(pool, mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.

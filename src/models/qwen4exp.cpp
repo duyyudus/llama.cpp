@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <unordered_map>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -380,12 +381,11 @@ llama_model_qwen4exp::graph::build_hc_mix(
     ggml_tensor * inject = nullptr;
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
+        // split before scaling so lo fuses SCALE+SILU and inject fuses SCALE+SIGMOID+SCALE+HC_POST
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        lo     = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
+        inject = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo)), 1.0f / (float) hc);
         cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
@@ -395,7 +395,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
@@ -735,8 +735,13 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+        if (use_dev) {
+            mctx->set_input_kpool_dev(upd_pos, upd_cells, upd_idxs, pool_mask, tail_idxs,
+                    new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
+        } else {
+            mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr,
+                    new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -750,31 +755,44 @@ public:
         bool res = true;
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
+        res &= n_pool            == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        if (use_dev) {
+            res &= n_upd         == mctx->get_n_kpool_upd();
+        }
 
         return res;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
-    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
-    ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key (host fallback)
+    ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block (host fallback)
+    ggml_tensor * upd_pos       = nullptr; // I32 [n_upd]          target slots for persistent device kpool tables
+    ggml_tensor * upd_cells     = nullptr; // I32 [1, n_upd]
+    ggml_tensor * upd_idxs      = nullptr; // I32 [kpool, n_upd]
+    ggml_tensor * pool_mask     = nullptr; // I32 [2, n_tokens] range mask or F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
+    // updated views of each GPU's persistent device kpool tensors (one set_rows per unique device buffer)
+    std::unordered_map<ggml_tensor *, ggml_tensor *> dev_cells_cur;
+    std::unordered_map<ggml_tensor *, ggml_tensor *> dev_idxs_cur;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0; // padded to a stable bound, never below 1
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    bool     use_dev = false;
+    uint32_t n_pool  = 0;
+    uint32_t n_upd   = 0;
+    uint32_t n_new   = 0; // padded to a stable bound, never below 1
+    uint32_t n_sel   = 0;
+    uint32_t n_kv    = 0;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -785,20 +803,40 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t n_pool = mctx_hyb->get_n_kpool();
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+    inp->n_pool  = n_pool;
+    inp->use_dev = cparams.fused_kpool_dev && cparams.fused_top_k_mask && mctx_hyb->has_kpool_dev();
 
-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
+    inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    if (inp->use_dev) {
+        inp->n_upd     = mctx_hyb->get_n_kpool_upd();
+        inp->upd_pos   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->n_upd);
+        inp->upd_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 1, inp->n_upd);
+        inp->upd_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_upd);
+        ggml_set_input(inp->upd_pos);
+        ggml_set_input(inp->upd_cells);
+        ggml_set_input(inp->upd_idxs);
+        ggml_build_forward_expand(gf, inp->upd_pos);
+        ggml_build_forward_expand(gf, inp->upd_cells);
+        ggml_build_forward_expand(gf, inp->upd_idxs);
+    } else {
+        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+        ggml_build_forward_expand(gf, inp->pool_cells);
+        ggml_build_forward_expand(gf, inp->pool_idxs);
+    }
+
+    if (cparams.fused_idx_range_mask) {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
+    inp->tail_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
-    ggml_build_forward_expand(gf, inp->pool_cells);
-    ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
@@ -833,10 +871,33 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+    const int64_t n_pool  = inp_kpool->n_pool;
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+
+    ggml_tensor * pool_cells_cur = inp_kpool->pool_cells;
+    ggml_tensor * pool_idxs_cur  = inp_kpool->pool_idxs;
+    if (inp_kpool->use_dev) {
+        auto kd = mctx_hyb->get_kpool_dev(il);
+        GGML_ASSERT(kd.cells != nullptr && kd.idxs != nullptr);
+        auto it = inp_kpool->dev_cells_cur.find(kd.cells);
+        if (it == inp_kpool->dev_cells_cur.end()) {
+            ggml_tensor * c_upd = ggml_set_rows(ctx0, kd.cells, inp_kpool->upd_cells, inp_kpool->upd_pos);
+            ggml_tensor * i_upd = ggml_set_rows(ctx0, kd.idxs,  inp_kpool->upd_idxs,  inp_kpool->upd_pos);
+            res->add_fused_node({LLM_FUSED_OP_KPOOL_DEV, c_upd, il});
+            res->add_fused_node({LLM_FUSED_OP_KPOOL_DEV, i_upd, il});
+            ggml_build_forward_expand(gf, c_upd);
+            ggml_build_forward_expand(gf, i_upd);
+            pool_cells_cur = ggml_view_1d(ctx0, c_upd, n_pool, 0);
+            pool_idxs_cur  = ggml_view_2d(ctx0, i_upd, kpool, n_pool, i_upd->nb[1], 0);
+            inp_kpool->dev_cells_cur[kd.cells] = pool_cells_cur;
+            inp_kpool->dev_idxs_cur[kd.idxs]   = pool_idxs_cur;
+        } else {
+            pool_cells_cur = it->second;
+            pool_idxs_cur  = inp_kpool->dev_idxs_cur[kd.idxs];
+        }
+    }
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
@@ -870,7 +931,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+    ggml_tensor * pooled = kpool_cache.gather_pooled(pool_cells_cur);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
@@ -884,6 +945,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (inp_kpool->pool_mask->type == GGML_TYPE_I32) {
+        res->add_fused_node({LLM_FUSED_OP_IDX_RANGE_MASK, score, il});
+    }
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -899,7 +963,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, pool_idxs_cur, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
@@ -907,7 +971,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     // the top blocks, then the incomplete tail with n_kv for missing cells
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+    ggml_tensor * sel_idx = ggml_get_rows(ctx0, pool_idxs_cur,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
     sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
     sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);

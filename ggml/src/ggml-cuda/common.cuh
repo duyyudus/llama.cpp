@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1462,9 +1463,76 @@ struct ggml_tensor_extra_gpu {
 #define USE_CUDA_GRAPH
 #endif
 
+// Quantizes 8 consecutive lanes of float4 (= 32 floats) into one block_q8_1, bit-exact with quantize_q8_1.
+static __device__ __forceinline__ void ggml_cuda_store_q8_1_float4(
+        block_q8_1 * __restrict__ dst_q8_1, const int ib, const int sub, const float4 r) {
+    float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 1, 32));
+    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 2, 32));
+    amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, 4, 32));
+
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(r.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(r.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(r.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(r.w / d);
+    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+    sum += ggml_cuda_shfl_xor(sum, 1, 32);
+    sum += ggml_cuda_shfl_xor(sum, 2, 32);
+    sum += ggml_cuda_shfl_xor(sum, 4, 32);
+
+    const uint32_t q4 = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                        ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+    ((uint32_t *) dst_q8_1[ib].qs)[sub] = q4;
+    if (sub == 0) {
+        dst_q8_1[ib].ds = make_half2(d, d * sum);
+    }
+}
+
 // defined in graph.cuh
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
+
+// Quantized src1 buffer kept between nodes on a single stream and invalidated whenever any op overwrites its range.
+struct ggml_cuda_src1_cache {
+    bool             enabled      = false;
+    bool             produced_now = false;
+    const void     * data         = nullptr;
+    size_t           src_nbytes   = 0;
+    int64_t          ne[GGML_MAX_DIMS] = {};
+    size_t           nb[GGML_MAX_DIMS] = {};
+    int              layout       = -1;
+    ggml_cuda_pool * pool         = nullptr;
+    void           * ptr          = nullptr;
+    size_t           size         = 0;
+    int64_t          n_hit        = 0;
+    int64_t          n_miss       = 0;
+
+    void release() {
+        if (ptr) {
+            pool->free(ptr, size);
+        }
+        produced_now = false;
+        data         = nullptr;
+        src_nbytes   = 0;
+        pool         = nullptr;
+        ptr          = nullptr;
+        size         = 0;
+    }
+
+    void invalidate_if_written(const ggml_tensor * node) {
+        if (!data || !node->data) {
+            return;
+        }
+        const char * lo  = (const char *) data;
+        const char * hi  = lo + src_nbytes;
+        const char * nlo = (const char *) node->data;
+        const char * nhi = nlo + ggml_nbytes(node);
+        if (nlo < hi && lo < nhi) {
+            release();
+        }
+    }
+};
 
 struct ggml_backend_cuda_context {
     int device;
@@ -1550,6 +1618,8 @@ struct ggml_backend_cuda_context {
     }
 #endif
 
+    ggml_cuda_src1_cache src1_cache;
+
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
@@ -1566,6 +1636,47 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+// Read-only lookup in src1_cache: never allocates or frees on the pool, safe when callers hold pool allocations.
+static inline void * ggml_cuda_src1_cache_peek(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    *hit = false;
+    if (!c.enabled || !c.ptr || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    if (c.data == src1->data && c.src_nbytes == ggml_nbytes(src1) && c.layout == layout && c.size >= nbytes && c.pool == &ctx.pool() &&
+            memcmp(c.ne, src1->ne, sizeof(c.ne)) == 0 && memcmp(c.nb, src1->nb, sizeof(c.nb)) == 0) {
+        *hit = true;
+        c.n_hit++;
+        return c.ptr;
+    }
+    return nullptr;
+}
+
+// Returns the cached or newly allocated Q8_1 buffer for src1 when src1_cache is active, else nullptr.
+static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    *hit = false;
+    if (!c.enabled || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    if (c.data == src1->data && c.src_nbytes == ggml_nbytes(src1) && c.layout == layout && c.size >= nbytes && c.pool == &ctx.pool() &&
+            memcmp(c.ne, src1->ne, sizeof(c.ne)) == 0 && memcmp(c.nb, src1->nb, sizeof(c.nb)) == 0) {
+        *hit = true;
+        c.n_hit++;
+        return c.ptr;
+    }
+    c.release();
+    c.pool       = &ctx.pool();
+    c.ptr        = c.pool->alloc(nbytes, &c.size);
+    c.data       = src1->data;
+    c.src_nbytes = ggml_nbytes(src1);
+    c.layout     = layout;
+    memcpy(c.ne, src1->ne, sizeof(c.ne));
+    memcpy(c.nb, src1->nb, sizeof(c.nb));
+    c.n_miss++;
+    return c.ptr;
+}
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;

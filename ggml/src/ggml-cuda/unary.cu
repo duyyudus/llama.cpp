@@ -721,7 +721,39 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 /* fused unary + mul */
 
 template <float (*op)(float)>
-static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+static __global__ void unary_mul_f32_vec4_q8_1(
+        const float4 * __restrict__ x4,
+        const float4 * __restrict__ g4,
+        float4       * __restrict__ dst4,
+        block_q8_1   * __restrict__ dst_q8_1,
+        const int ncols4,
+        const int npad4) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i < ncols4) {
+        const float4 xv = x4[i];
+        const float4 gv = g4[i];
+        const float4 r = make_float4(
+            op(xv.x) * gv.x,
+            op(xv.y) * gv.y,
+            op(xv.z) * gv.z,
+            op(xv.w) * gv.w);
+        dst4[i] = r;
+        ggml_cuda_store_q8_1_float4(dst_q8_1, i >> 3, i & 7, r);
+    } else if (i < npad4) {
+        const int ib  = i >> 3;
+        const int sub = i & 7;
+        ((uint32_t *) dst_q8_1[ib].qs)[sub] = 0;
+        if (sub == 0) {
+            dst_q8_1[ib].ds = make_half2(0.0f, 0.0f);
+        }
+    }
+}
+
+template <float (*op)(float)>
+static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        void * dst_q8_1, int64_t ncols_padded) {
     // unary_node: UNARY op applied to unary_node->src[0]
     // mul_node:   MUL(a, b) where one of a/b is unary_node
     // Output goes to mul_node->data
@@ -746,6 +778,23 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const int64_t unary_stride = unary_src->nb[1];
     const int64_t other_stride = other_src->nb[1];
 
+    if (dst_q8_1 != nullptr) {
+        GGML_ASSERT(unary_src->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) && ggml_is_contiguous(mul_node) &&
+                ggml_nrows(mul_node) == 1 && (nc % QK8_1) == 0 && (ncols_padded % QK8_1) == 0 && ncols_padded >= nc &&
+                ((uintptr_t) unary_src->data & 15) == 0 && ((uintptr_t) other_src->data & 15) == 0 &&
+                ((uintptr_t) mul_node->data & 15) == 0);
+        const int ncols4 = (int) (nc / 4);
+        const int npad4  = (int) (ncols_padded / 4);
+        const int block_size = 256;
+        const int num_blocks = (npad4 + block_size - 1) / block_size;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(num_blocks, 1, 1), dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(unary_mul_f32_vec4_q8_1<op>, launch_params,
+                (const float4 *) unary_src->data, (const float4 *) other_src->data,
+                (float4 *) mul_node->data, (block_q8_1 *) dst_q8_1, ncols4, npad4);
+        return;
+    }
+
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                              (half *) mul_node->data, k, nc,
@@ -761,20 +810,129 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+        void * dst_q8_1, int64_t ncols_padded) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
-            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, dst_q8_1, ncols_padded);
             break;
         case GGML_UNARY_OP_SIGMOID:
-            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node, dst_q8_1, ncols_padded);
             break;
         case GGML_UNARY_OP_SOFTPLUS:
-            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node, dst_q8_1, ncols_padded);
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+/* fused scale + silu */
+
+template <bool write_q8_1>
+static __global__ void scale_silu_f32_vec4(
+        const float4 * __restrict__ x4,
+        float4       * __restrict__ dst4,
+        block_q8_1   * __restrict__ dst_q8_1,
+        const int ncols4,
+        const int npad4,
+        const int s01_4,
+        const float scale,
+        const float bias) {
+    ggml_cuda_pdl_lc();
+    const int i   = blockDim.x * blockIdx.x + threadIdx.x;
+    const int row = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    if (i < ncols4) {
+        const float4 xv = x4[(int64_t) row * s01_4 + i];
+        const float4 r = make_float4(
+            op_silu(scale * xv.x + bias),
+            op_silu(scale * xv.y + bias),
+            op_silu(scale * xv.z + bias),
+            op_silu(scale * xv.w + bias));
+        dst4[(int64_t) row * ncols4 + i] = r;
+        if constexpr (write_q8_1) {
+            ggml_cuda_store_q8_1_float4(dst_q8_1, i >> 3, i & 7, r);
+        }
+    } else if constexpr (write_q8_1) {
+        if (i < npad4) {
+            const int ib  = i >> 3;
+            const int sub = i & 7;
+            ((uint32_t *) dst_q8_1[ib].qs)[sub] = 0;
+            if (sub == 0) {
+                dst_q8_1[ib].ds = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+static __global__ void scale_silu_f32_strided(
+        const float * __restrict__ x,
+        float       * __restrict__ dst,
+        const int64_t k,
+        const int64_t ne0,
+        const int64_t s01,
+        const float scale,
+        const float bias) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (idx >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const int64_t row = idx / ne0;
+    const int64_t col = idx % ne0;
+    dst[idx] = op_silu(scale * x[row * s01 + col] + bias);
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node,
+        void * dst_q8_1, int64_t ncols_padded) {
+    const ggml_tensor * src = scale_node->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src) && ggml_is_contiguous(silu_node));
+    GGML_ASSERT(src->ne[2] == 1 && src->ne[3] == 1);
+
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+    const float bias  = ggml_get_op_params_f32(scale_node, 1);
+
+    const int64_t ne0   = src->ne[0];
+    const int64_t nrows = src->ne[1];
+    const int64_t s01   = src->nb[1] / sizeof(float);
+    cudaStream_t stream = ctx.stream();
+
+    const bool can_vec4 = (ne0 % 4) == 0 && (s01 % 4) == 0 && nrows <= 65535 &&
+        ((uintptr_t) src->data & 15) == 0 && ((uintptr_t) silu_node->data & 15) == 0;
+
+    if (dst_q8_1 != nullptr) {
+        GGML_ASSERT(can_vec4 && nrows == 1 && (ne0 % QK8_1) == 0 && (ncols_padded % QK8_1) == 0 && ncols_padded >= ne0);
+        const int ncols4 = (int) (ne0 / 4);
+        const int npad4  = (int) (ncols_padded / 4);
+        const int block_size = 256;
+        const int num_blocks = (npad4 + block_size - 1) / block_size;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(num_blocks, 1, 1), dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(scale_silu_f32_vec4<true>, launch_params,
+                (const float4 *) src->data, (float4 *) silu_node->data, (block_q8_1 *) dst_q8_1,
+                ncols4, npad4, (int) (s01 / 4), scale, bias);
+        return;
+    }
+
+    if (can_vec4) {
+        const int ncols4 = (int) (ne0 / 4);
+        const int block_size = 256;
+        const int num_blocks = (ncols4 + block_size - 1) / block_size;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(num_blocks, (unsigned int) nrows, 1), dim3(block_size, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(scale_silu_f32_vec4<false>, launch_params,
+                (const float4 *) src->data, (float4 *) silu_node->data, (block_q8_1 *) nullptr,
+                ncols4, ncols4, (int) (s01 / 4), scale, bias);
+        return;
+    }
+
+    const int64_t k = ne0 * nrows;
+    const int64_t num_blocks = (k + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) num_blocks, 1, 1), dim3(CUDA_SILU_BLOCK_SIZE, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(scale_silu_f32_strided, launch_params,
+            (const float *) src->data, (float *) silu_node->data, k, ne0, s01, scale, bias);
 }
 
 /* fused relu + sqr */

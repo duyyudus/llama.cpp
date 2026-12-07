@@ -540,7 +540,11 @@ static void rms_norm_f32_dispatch(
         } else if (n4 <= 512) {
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
-            RMS_NORM_LAUNCH(1024, 1, true);
+            if constexpr (!do_multiply) {
+                RMS_NORM_LAUNCH(256,  4, true);
+            } else {
+                RMS_NORM_LAUNCH(512,  2, true);
+            }
         } else if (n4 <= 4096) {
             RMS_NORM_LAUNCH(1024, 4, true);
         } else {
@@ -841,7 +845,124 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
-void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
+// Contiguous F32 RMS_NORM * weight with bit-exact Q8_1 side-output (supports 1 or more rows).
+template <int block_size, int vpt>
+static __global__ void rms_norm_mul_f32_q8_1(
+        const float4 * __restrict__ x4, const float4 * __restrict__ mul4,
+        float4 * __restrict__ dst4, block_q8_1 * __restrict__ dst_q8_1,
+        const int ncols, const int ncols_padded_row, const int mul_nrows, const float eps) {
+    ggml_cuda_pdl_lc();
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols / 4;
+    const int npad4  = ncols_padded_row / 4;
+    extern __shared__ float s_sum[];
+
+    const float4 * x_row   = x4   + (int64_t) row * ncols4;
+    const float4 * mul_row = mul4 + (int64_t) (mul_nrows > 1 ? row : 0) * ncols4;
+    float4       * dst_row = dst4 + (int64_t) row * ncols4;
+    block_q8_1   * q8_row  = dst_q8_1 + (int64_t) row * (ncols_padded_row / QK8_1);
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            xs[k] = x_row[i];
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 m = mul_row[i];
+            const float4 r = make_float4(scale*xs[k].x*m.x, scale*xs[k].y*m.y, scale*xs[k].z*m.z, scale*xs[k].w*m.w);
+            dst_row[i] = r;
+            ggml_cuda_store_q8_1_float4(q8_row, i >> 3, i & 7, r);
+        } else if (i < npad4) {
+            const int ib  = i >> 3;
+            const int sub = i & 7;
+            ((uint32_t *) q8_row[ib].qs)[sub] = 0;
+            if (sub == 0) {
+                q8_row[ib].ds = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+// One warp per 128-element head: RMS_NORM(x) * w * sigmoid(gate), with optional bit-exact Q8_1 side-output.
+template <bool write_q8_1>
+static __global__ void rms_norm_mul_sigmoid_mul_128_f32(
+        const float4 * __restrict__ x4,
+        const float4 * __restrict__ w4,
+        const float4 * __restrict__ g4,
+        float4       * __restrict__ dst4,
+        block_q8_1   * __restrict__ dst_q8_1,
+        const float eps) {
+    ggml_cuda_pdl_lc();
+    const int64_t row = blockIdx.x;
+    const int     tid = threadIdx.x;
+    const int64_t idx = row * 32 + tid;
+
+    ggml_cuda_pdl_sync();
+    const float4 xv = x4[idx];
+    float tmp = xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+    tmp = warp_reduce_sum<32>(tmp);
+    const float scale = rsqrtf(tmp * (1.0f / 128.0f) + eps);
+
+    const float4 wv = w4[tid];
+    const float4 gv = g4[idx];
+    const float4 r = make_float4(
+        (scale * xv.x * wv.x) * (1.0f / (1.0f + expf(-gv.x))),
+        (scale * xv.y * wv.y) * (1.0f / (1.0f + expf(-gv.y))),
+        (scale * xv.z * wv.z) * (1.0f / (1.0f + expf(-gv.z))),
+        (scale * xv.w * wv.w) * (1.0f / (1.0f + expf(-gv.w))));
+    dst4[idx] = r;
+
+    if constexpr (write_q8_1) {
+        ggml_cuda_store_q8_1_float4(dst_q8_1, (int) (row * 4 + (tid >> 3)), tid & 7, r);
+    }
+}
+
+void ggml_cuda_op_rms_norm_mul_sigmoid_mul_fused(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * rms_norm, const ggml_tensor * mul_w, const ggml_tensor * gate, ggml_tensor * dst,
+        void * dst_q8_1, int64_t ncols_padded) {
+    const ggml_tensor * x = rms_norm->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && mul_w->type == GGML_TYPE_F32 &&
+                gate->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[0] == 128 && mul_w->ne[0] == 128 &&
+                mul_w->ne[1] == 1 && mul_w->ne[2] == 1 && mul_w->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(mul_w) &&
+                ggml_is_contiguous(gate) && ggml_is_contiguous(dst));
+    GGML_ASSERT(((uintptr_t) x->data & 15) == 0 && ((uintptr_t) mul_w->data & 15) == 0 &&
+                ((uintptr_t) gate->data & 15) == 0 && ((uintptr_t) dst->data & 15) == 0);
+
+    const int64_t nrows = ggml_nrows(x);
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) nrows, 1, 1), dim3(32, 1, 1), 0, ctx.stream());
+    if (dst_q8_1 != nullptr) {
+        GGML_ASSERT(nrows * 128 == ncols_padded);
+        ggml_cuda_kernel_launch(rms_norm_mul_sigmoid_mul_128_f32<true>, launch_params,
+                (const float4 *) x->data, (const float4 *) mul_w->data, (const float4 *) gate->data,
+                (float4 *) dst->data, (block_q8_1 *) dst_q8_1, eps);
+    } else {
+        ggml_cuda_kernel_launch(rms_norm_mul_sigmoid_mul_128_f32<false>, launch_params,
+                (const float4 *) x->data, (const float4 *) mul_w->data, (const float4 *) gate->data,
+                (float4 *) dst->data, (block_q8_1 *) nullptr, eps);
+    }
+}
+
+void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor,
+        void * dst_q8_1, int64_t ncols_padded) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
 
@@ -869,6 +990,32 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t ne01 = rms_norm_src->ne[1];
     const int64_t ne02 = rms_norm_src->ne[2];
     const int64_t ne03 = rms_norm_src->ne[3];
+
+    if (dst_q8_1 != nullptr) {
+        const int64_t ncols_padded_row = ne01 == 1 ? ncols_padded : ne00;
+        GGML_ASSERT(rms_norm_src->type == GGML_TYPE_F32 && ne02 == 1 && ne03 == 1 &&
+                ggml_is_contiguous(rms_norm_src) && ggml_is_contiguous(mul_src) && ggml_is_contiguous(mul_tensor) &&
+                mul_src->ne[0] == ne00 && (mul_src->ne[1] == 1 || mul_src->ne[1] == ne01) &&
+                mul_src->ne[2] == 1 && mul_src->ne[3] == 1 &&
+                (ne00 % QK8_1) == 0 && (ncols_padded_row % QK8_1) == 0 && ncols_padded_row <= 4096 &&
+                (ne01 == 1 || ne01 * ne00 == ncols_padded) &&
+                ((uintptr_t) rms_norm_src->data & 15) == 0 && ((uintptr_t) mul_src->data & 15) == 0 &&
+                ((uintptr_t) mul_tensor->data & 15) == 0);
+        if (ncols_padded_row <= 2048) {
+            const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ne01, 1, 1), dim3(512, 1, 1), 32 * sizeof(float), stream);
+            ggml_cuda_kernel_launch(rms_norm_mul_f32_q8_1<512, 1>, launch_params,
+                (const float4 *) rms_norm_src->data, (const float4 *) mul_src->data,
+                (float4 *) mul_tensor->data, (block_q8_1 *) dst_q8_1,
+                (int) ne00, (int) ncols_padded_row, (int) mul_src->ne[1], eps);
+        } else {
+            const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ne01, 1, 1), dim3(512, 1, 1), 32 * sizeof(float), stream);
+            ggml_cuda_kernel_launch(rms_norm_mul_f32_q8_1<512, 2>, launch_params,
+                (const float4 *) rms_norm_src->data, (const float4 *) mul_src->data,
+                (float4 *) mul_tensor->data, (block_q8_1 *) dst_q8_1,
+                (int) ne00, (int) ncols_padded_row, (int) mul_src->ne[1], eps);
+        }
+        return;
+    }
 
     const size_t ts0 = ggml_type_size(rms_norm_src->type);
     GGML_ASSERT(rms_norm_src->nb[0] == ts0);

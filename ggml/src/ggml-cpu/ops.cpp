@@ -5643,7 +5643,7 @@ static void ggml_compute_forward_set_rows_impl(
     assert(ne0  == nc);
     assert(ne2  == ne02);
     assert(ne3  == ne03);
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32));
     assert(ne02 % ne11 == 0);
     assert(ne03 % ne12 == 0);
 
@@ -5704,6 +5704,12 @@ static void ggml_compute_forward_set_rows_impl(
                         from_float(wdata,
                                 ((char *) dst->data + i1*nb1 + i02*nb2 + i03*nb3), nc);
                     }
+                } else if constexpr (std::is_same_v<src_t, int32_t>) {
+                    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+                    memcpy(
+                                        ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3),
+                                        ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
+                                        rs);
                 } else {
                     GGML_ABORT("src0->type = %d (%s) not supported", src0->type, ggml_type_name(src0->type));
                 }
@@ -5746,6 +5752,16 @@ void ggml_compute_forward_set_rows(
                     ggml_compute_forward_set_rows_impl<ggml_bf16_t, int64_t>(params, dst);
                 } else if (src1->type == GGML_TYPE_I32) {
                     ggml_compute_forward_set_rows_impl<ggml_bf16_t, int32_t>(params, dst);
+                } else {
+                    GGML_ABORT("src1->type = %d (%s) not supported", src1->type, ggml_type_name(src1->type));
+                }
+            } break;
+        case GGML_TYPE_I32:
+            {
+                if (src1->type == GGML_TYPE_I64) {
+                    ggml_compute_forward_set_rows_impl<int32_t, int64_t>(params, dst);
+                } else if (src1->type == GGML_TYPE_I32) {
+                    ggml_compute_forward_set_rows_impl<int32_t, int32_t>(params, dst);
                 } else {
                     GGML_ABORT("src1->type = %d (%s) not supported", src1->type, ggml_type_name(src1->type));
                 }
@@ -12727,10 +12743,12 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
+    const bool mask_is_range = m->type == GGML_TYPE_I32;
+
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || mask_is_range);
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12774,10 +12792,16 @@ void ggml_compute_forward_lightning_indexer(
 
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const float *   w_row = (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+            const char  *   m_ptr =            (char *)   m->data + t*nbm1 + (s%nem3)*nbm3;
+            float       * dst_row = (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const int p0 = mask_is_range ? ((const int32_t *) m_ptr)[0] : 0;
+            const int p1 = mask_is_range ? ((const int32_t *) m_ptr)[1] : n_kv;
             for (int ik = ir0; ik < ir1; ++ik) {
+                if (mask_is_range && (ik < p0 || ik >= p1)) {
+                    dst_row[ik] = -INFINITY;
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -12794,7 +12818,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = mask_is_range ? score : score + GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) m_ptr)[ik]);
             }
         }
     }

@@ -145,6 +145,87 @@ static __global__ void dsv4_hc_pre_f32(
     dst[i0*sd0 + it*sd1] = scale * sum;
 }
 
+// Contiguous float4 gated pre-mix with optional bit-exact Q8_1 side-output for n_tokens == 1.
+template <bool write_q8_1>
+static __global__ void dsv4_hc_pre_gated_vec4_f32(
+        const float4 * __restrict__ x4,
+        const float4 * __restrict__ w4,
+        float4       * __restrict__ dst4,
+        block_q8_1   * __restrict__ dst_q8_1,
+        const int64_t n_embd4,
+        const int64_t npad4,
+        const int64_t hc,
+        const float   scale) {
+    ggml_cuda_pdl_lc();
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t it = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    if (i4 < n_embd4) {
+        const int64_t base = it * hc * n_embd4 + i4;
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float4 xv = x4[base + ih * n_embd4];
+            const float4 wv = w4[base + ih * n_embd4];
+            sum.x += xv.x * (1.0f / (1.0f + expf(-wv.x)));
+            sum.y += xv.y * (1.0f / (1.0f + expf(-wv.y)));
+            sum.z += xv.z * (1.0f / (1.0f + expf(-wv.z)));
+            sum.w += xv.w * (1.0f / (1.0f + expf(-wv.w)));
+        }
+        const float4 r = make_float4(scale * sum.x, scale * sum.y, scale * sum.z, scale * sum.w);
+        dst4[it * n_embd4 + i4] = r;
+        if constexpr (write_q8_1) {
+            ggml_cuda_store_q8_1_float4(dst_q8_1, (int) (i4 >> 3), (int) (i4 & 7), r);
+        }
+    } else if constexpr (write_q8_1) {
+        if (i4 < npad4) {
+            const int ib  = (int) (i4 >> 3);
+            const int sub = (int) (i4 & 7);
+            ((uint32_t *) dst_q8_1[ib].qs)[sub] = 0;
+            if (sub == 0) {
+                dst_q8_1[ib].ds = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+// Contiguous float4 identity-comb post-mix: reads x once and scatters across all hc streams.
+template <bool gated>
+static __global__ void dsv4_hc_post_nocomb_vec4_f32(
+        const float4 * __restrict__ x4,
+        const float4 * __restrict__ res4,
+        const float  * __restrict__ post,
+        float4       * __restrict__ dst4,
+        const int64_t n_embd4,
+        const int64_t hc,
+        const int64_t sp0,
+        const int64_t sp1,
+        const float   gate_scale_in,
+        const float   gate_scale_out) {
+    ggml_cuda_pdl_lc();
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i4 >= n_embd4) {
+        return;
+    }
+    const int64_t it = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    const float4 xv = x4[it * n_embd4 + i4];
+    const int64_t base = it * hc * n_embd4 + i4;
+    for (int64_t idst = 0; idst < hc; ++idst) {
+        float p = post[idst * sp0 + it * sp1];
+        if constexpr (gated) {
+            p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+        }
+        const float4 rv = res4[base + idst * n_embd4];
+        dst4[base + idst * n_embd4] = make_float4(
+            xv.x * p + rv.x,
+            xv.y * p + rv.y,
+            xv.z * p + rv.z,
+            xv.w * p + rv.w);
+    }
+}
+
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated>
 static __global__ void dsv4_hc_post_f32(
@@ -245,7 +326,8 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        void * dst_q8_1, int64_t ncols_padded) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -263,6 +345,39 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+
+    const bool can_vec4 = gated && (n_embd % 4) == 0 && n_tokens <= 65535 &&
+        ggml_is_contiguous(x) && ggml_is_contiguous(weights) && ggml_is_contiguous(dst) &&
+        ((uintptr_t) x->data & 15) == 0 && ((uintptr_t) weights->data & 15) == 0 &&
+        ((uintptr_t) dst->data & 15) == 0;
+
+    if (dst_q8_1 != nullptr) {
+        GGML_ASSERT(can_vec4 && n_tokens == 1 && (n_embd % QK8_1) == 0 && (ncols_padded % QK8_1) == 0 && ncols_padded >= n_embd);
+        const int block_size = 256;
+        const int64_t n_embd4 = n_embd / 4;
+        const int64_t npad4   = ncols_padded / 4;
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((npad4 + block_size - 1) / block_size, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+        ggml_cuda_kernel_launch(dsv4_hc_pre_gated_vec4_f32<true>, launch_params,
+                (const float4 *) x->data, (const float4 *) weights->data,
+                (float4 *) dst->data, (block_q8_1 *) dst_q8_1,
+                n_embd4, npad4, hc, scale);
+        return;
+    }
+
+    if (can_vec4) {
+        const int block_size = 256;
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+        ggml_cuda_kernel_launch(dsv4_hc_pre_gated_vec4_f32<false>, launch_params,
+                (const float4 *) x->data, (const float4 *) weights->data,
+                (float4 *) dst->data, (block_q8_1 *) nullptr,
+                n_embd4, n_embd4, hc, scale);
+        return;
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;
@@ -313,6 +428,24 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
+
+    if (comb == nullptr && (n_embd % 4) == 0 && n_tokens <= 65535 &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst) &&
+            ((uintptr_t) x->data & 15) == 0 && ((uintptr_t) residual->data & 15) == 0 &&
+            ((uintptr_t) dst->data & 15) == 0) {
+        const int block_size = 256;
+        const int64_t n_embd4 = n_embd / 4;
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+        auto kernel = gated ? dsv4_hc_post_nocomb_vec4_f32<true> : dsv4_hc_post_nocomb_vec4_f32<false>;
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float4 *) x->data, (const float4 *) residual->data,
+                (const float *) post->data, (float4 *) dst->data,
+                n_embd4, hc, nbp0 / sizeof(float), nbp1 / sizeof(float),
+                gate_in, gate_out);
+        return;
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * hc * n_tokens;

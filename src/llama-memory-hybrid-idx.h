@@ -5,6 +5,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 //
@@ -106,6 +107,32 @@ public:
         return res;
     }
 
+    // Persistent per-device kpool tables updated incrementally in-graph via set_rows.
+    struct kpool_dev {
+        ggml_tensor * cells = nullptr; // I32 [1, kpool_dev_cap]
+        ggml_tensor * idxs  = nullptr; // I32 [kpool, kpool_dev_cap]
+    };
+
+    struct kpool_dev_sync {
+        llama_seq_id seq_id      = -1; // single synced sequence, -1 forces full scatter
+        uint32_t     n_pool_real = 0;
+        std::vector<llama_pos> pool_end;
+    };
+
+    kpool_dev get_kpool_dev(int32_t il) const;
+    uint32_t  get_kpool_dev_cap() const { return kpool_dev_cap; }
+    bool      has_kpool_dev() const { return kpool_dev_cap > 0 && !layer_kpool_dev.empty(); }
+
+    kpool_dev_sync & kpool_dev_sync_get() { return kpool_sync; }
+    const kpool_dev_sync & kpool_dev_sync_get() const { return kpool_sync; }
+    void kpool_dev_sync_invalidate() {
+        kpool_sync.seq_id = -1;
+        kpool_sync.n_pool_real = 0;
+        kpool_sync.pool_end.clear();
+    }
+
+    static constexpr uint32_t KPOOL_DEV_PAD_SLACK = 256;
+
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
@@ -119,6 +146,12 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // persistent per-buffer-type kpool device tables (pool_cells and pool_idxs)
+    llama_memory_bufs kpool_bufs;
+    std::unordered_map<int32_t, kpool_dev> layer_kpool_dev;
+    uint32_t kpool_dev_cap = 0;
+    kpool_dev_sync kpool_sync;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -193,12 +226,19 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_upd() const; // Entries to scatter into persistent device kpool tables this ubatch.
+    llama_memory_hybrid_idx::kpool_dev get_kpool_dev(int32_t il) const;
+    bool has_kpool_dev() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+    // incremental update for persistent device kpool tables (sets upd_pos/upd_cells/upd_idxs instead of full pool_cells/pool_idxs)
+    void set_input_kpool_dev(ggml_tensor * upd_pos, ggml_tensor * upd_cells, ggml_tensor * upd_idxs, ggml_tensor * pool_mask,
+                             ggml_tensor * tail_idxs, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+                             const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
