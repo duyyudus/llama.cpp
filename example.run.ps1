@@ -17,5 +17,6 @@ $models = "C:\path\to\models\Qwen4-35B-A3B-UD-Q4_K_XL"
     -ngl 99 -sm layer -dev CUDA1,CUDA0 -ts 48,52 `
     --spec-type draft-mtp -ctkd q8_0 -ctvd q8_0 --spec-draft-n-ubatch 128 --spec-draft-n-max 2 `
     -fa on -fit off -lm none -bs `
+    --ctx-checkpoints 6 --slot-prompt-similarity 0.9 `
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 `
     --host 127.0.0.1 --port 8001 @args
