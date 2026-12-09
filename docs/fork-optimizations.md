@@ -34,6 +34,11 @@ Target testbed: Windows (WDDM), AMD Ryzen 7 7800X3D (8C/16T, 31.4 GiB DDR5-5600)
 - **Unloaded MTP slot exclusion**: Excluded unloaded `nextn` (`blk.40`) layers from `i_gpu_start` / `act_gpu_layers` split slot math when `!ml.load_mtp`, preventing skewed 2-GPU splits.
 - **Zero-distribution & lazy-grammar `-bs`**: Added `llama_sampler_chain_params::skip_distributions` (transfers only the 4-byte sampled token ID instead of 248,320-vocab logits/probs when `n_probs == 0`) and keeps `-bs` active alongside lazy grammars (such as tool calling / JSON schemas), falling back to CPU grammar filtering only when needed.
 
+### 5. Qwen4-35B-A3B GGUF Utility (`tools/qwen4-gguf`)
+- Files: `tools/qwen4-gguf/qwen4_gguf_tool.py`, `tools/qwen4-gguf/README.md`
+- Pure-Python utility (optional `huggingface_hub`, automatic `build/bin/ggml-base.dll` `gguf_init_from_file` check) for inspecting, grafting updated MTP layers (`blk.40.*`), and stripping built-in engram tables (`per_layer_token_embd.weight`) on Qwen4-35B-A3B GGUF variants, including custom/mixed repacks not supported by upstream `graft_mtp.py`.
+- Supports fast zero-extra-space in-place MTP patching when the 30-tensor `blk.40.*` layout matches, as well as verified staging-directory rebuilds for changing built-in MTP precision (e.g. `Q5_K -> Q8_0`) or stripping `per_layer_token_embd.weight` when pairing with a standalone engram GGUF.
+
 ## Measured Performance
 
 ### `llama-bench` (`Qwen4-35B-A3B-UD-Q4_K_XL`, `-ctk q8_0 -ctv q8_0 -fa 1 -ngl 99 -sm layer -ub 512 -lm none -p 512 -n 64 -r 2`)
@@ -108,6 +113,21 @@ llama-server.exe `
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 ```
 *(Swap `-ts 48,52` for `-ts 44,56` for `~83.7 t/s` short-ctx / `~71.7 t/s` at 131k when desktop VRAM usage on `CUDA0` is light.)*
+
+## Qwen4 GGUF Maintenance (`tools/qwen4-gguf`)
+
+For custom or mixed Qwen4-35B-A3B GGUF variants (which upstream `graft_mtp.py` rejects due to header/whole-file SHA-256 checks), use [tools/qwen4-gguf/qwen4_gguf_tool.py](../tools/qwen4-gguf/qwen4_gguf_tool.py) (see [tools/qwen4-gguf/README.md](../tools/qwen4-gguf/README.md) for all flags):
+
+```powershell
+# Inspect MTP precision, built-in engram status, and blk.40.* SHA-256
+python tools/qwen4-gguf/qwen4_gguf_tool.py inspect path/to/model.gguf --hash-mtp
+
+# Patch updated MTP in place from Hugging Face (downloads only blk.40.* bytes)
+python tools/qwen4-gguf/qwen4_gguf_tool.py graft-mtp path/to/model.gguf --from-hf auto --backup old_mtp.bin
+
+# Strip built-in per_layer_token_embd.weight (~11.5 GB) when using a standalone engram GGUF
+python tools/qwen4-gguf/qwen4_gguf_tool.py strip-engram path/to/model.gguf --in-place --staging-dir D:\
+```
 
 ## Hardware Switching Guide & Caveats
 
