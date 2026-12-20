@@ -134,6 +134,10 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// Create a separate chain for GPU shortlisting if top-k is the first active sampler.
+// The caller owns the chain and still applies the original samplers to the returned candidates.
+LLAMA_API llama_sampler * llama_sampler_init_top_k_prefix(const llama_model * model, const llama_sampler * chain);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 

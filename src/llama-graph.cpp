@@ -4873,6 +4873,27 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
+    // A single top-k chain can select all verification rows in one pass, including empty prompt batches.
+    if (cparams.n_seq_max == 1 && samplers.size() == 1 && samplers.begin()->first == 0 &&
+            (n_rows == 0 || sampling_rows[0].size() == n_rows) &&
+            ggml_is_contiguous(res->t_logits) && ggml_nrows(res->t_logits) == n_rows) {
+        const int32_t k = llama_sampler_backend_top_k(samplers.begin()->second);
+        if (k > 0) {
+            auto * logits = res->t_logits;
+            auto * ids    = ggml_top_k(ctx0, logits, k);
+            auto * rows   = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_rows);
+            auto * values = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, ids), k, n_rows);
+            ggml_build_forward_expand(gf, values);
+
+            res->t_sampling_all = { ids, values };
+            if (n_rows > 0) {
+                res->t_candidates     = { ids };
+                res->t_sampled_logits = { values };
+            }
+            return;
+        }
+    }
+
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 

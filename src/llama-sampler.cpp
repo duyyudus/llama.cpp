@@ -1,4 +1,6 @@
 #include "llama-sampler.h"
+#include "llama-ext.h"
+#include "llama-model.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -1522,6 +1524,43 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_top_k>,
 };
+
+llama_sampler * llama_sampler_init_top_k_prefix(const llama_model * model, const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return nullptr;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    for (const auto & entry : chain->samplers) {
+        if (entry.ptr->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (entry.ptr->iface != &llama_sampler_top_k_i) {
+            return nullptr;
+        }
+
+        const int32_t k = ((const llama_sampler_top_k *) entry.ptr->ctx)->k;
+        if (k > 128 || k >= llama_vocab_n_tokens(llama_model_get_vocab(model))) {
+            return nullptr;
+        }
+
+        auto * prefix = llama_sampler_chain_init(chain->params);
+        llama_sampler_chain_add(prefix, llama_sampler_clone(entry.ptr));
+        return prefix;
+    }
+    return nullptr;
+}
+
+int32_t llama_sampler_backend_top_k(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || llama_sampler_chain_n(smpl) != 1) {
+        return 0;
+    }
+    const auto & entry = ((const llama_sampler_chain *) smpl->ctx)->samplers.front();
+    if (!entry.is_backend || entry.ptr->iface != &llama_sampler_top_k_i) {
+        return 0;
+    }
+    return ((const llama_sampler_top_k *) entry.ptr->ctx)->k;
+}
 
 struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
     const bool is_empty = (k <= 0);

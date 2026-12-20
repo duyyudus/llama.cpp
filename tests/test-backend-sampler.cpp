@@ -1851,6 +1851,41 @@ static void test_multi_output_dist_transaction(const test_params & params) {
     printf("backend multi-output dist transaction test PASSED\n");
 }
 
+static void test_multi_output_top_k(const test_params & params) {
+    const uint32_t k = 8;
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(k));
+    std::vector<llama_sampler_seq_config> configs = {{ 0, chain.get() }};
+    std::vector<llama_sampler_seq_config> empty;
+    test_context filtered(params, configs, 1, 4, 2, 4);
+    test_context raw(params, empty, 1, 4, 2, 4);
+
+    // No outputs in the first ubatch, then two output pairs at different host offsets.
+    for (auto * ctx : { filtered.ctx.get(), raw.ctx.get() }) {
+        common_batch batch(ctx);
+        for (int i = 0; i < 6; ++i) {
+            batch.add(i, i, 0, i >= 2);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    }
+
+    llama_sampler_ptr top_k(llama_sampler_init_top_k(k));
+    for (int i = 2; i < 6; ++i) {
+        const float * logits = llama_get_logits_ith(raw.ctx.get(), i);
+        const auto expected = apply_cpu_sampler({ logits, logits + raw.n_vocab }, top_k.get());
+        GGML_ASSERT(llama_get_sampled_logits_count_ith(filtered.ctx.get(), i) == k);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(filtered.ctx.get(), i) == k);
+        const auto * ids = llama_get_sampled_candidates_ith(filtered.ctx.get(), i);
+        const auto * values = llama_get_sampled_logits_ith(filtered.ctx.get(), i);
+        GGML_ASSERT(std::unordered_set<llama_token>(ids, ids + k).size() == k);
+        for (uint32_t j = 0; j < k; ++j) {
+            GGML_ASSERT(ids[j] >= 0 && ids[j] < raw.n_vocab);
+            GGML_ASSERT(std::fabs(values[j] - logits[ids[j]]) < 1e-4f);
+            GGML_ASSERT(values[j] >= expected.back().logit - 1e-4f);
+        }
+    }
+}
+
 static void test_multi_output_sampling_chain(const test_params & params) {
     const llama_seq_id seq_id = 0;
     const uint32_t seed = 88;
@@ -2090,6 +2125,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_limit",                  test_multi_output_limit,               true },
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
+    { "test_multi_output_top_k",                  test_multi_output_top_k,               true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
 };
@@ -2182,6 +2218,7 @@ static std::vector<const backend_test_case *> collect_tests_to_run(const std::st
                 test.name == "test_set_sampler"                 ||
                 test.name == "test_mixed"                       ||
                 test.name == "test_top_p"                       ||
+                test.name == "test_multi_output_top_k" ||
                 test.name == "test_multi_output_sampling_chain" ||
                 test.name == "test_multi_output_cpu_suffix") {
                 fprintf(stderr, "Skipping test '%s' on HIP backend (no backend TOP_K support)\n", test.name.c_str());

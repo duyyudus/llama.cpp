@@ -2428,9 +2428,24 @@ static void copy_tensor_async_rows(
     const buffer_view<T> & dst,
     size_t stride,
     uint32_t row_offset,
+    uint32_t n_rows,
     ggml_backend_sched_t sched,
     std::vector<uint32_t> * counts = nullptr) {
     if (!dst.has_data()) {
+        return;
+    }
+
+    // Batched samplers return one matrix instead of a tensor per output.
+    if (tensors.size() == 1 && n_rows > 1) {
+        auto * tensor = tensors.front();
+        GGML_ASSERT(tensor && ggml_is_contiguous(tensor) && ggml_nrows(tensor) == n_rows);
+        GGML_ASSERT((size_t) tensor->ne[0] <= stride && (row_offset + n_rows)*stride <= dst.size);
+        GGML_ASSERT(counts && row_offset + n_rows <= counts->size());
+
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
+        ggml_backend_tensor_get_2d_async(backend, tensor, dst.data + row_offset*stride, 0,
+                tensor->nb[1], n_rows, tensor->nb[1], stride*sizeof(T));
+        std::fill_n(counts->begin() + row_offset, n_rows, tensor->ne[0]);
         return;
     }
 
@@ -2888,10 +2903,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
-            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
-            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
-            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
-            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, n_outputs, sched.get());
+            copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, n_outputs, sched.get(), &sampling.logits_count);
+            copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, n_outputs, sched.get(), &sampling.probs_count);
+            copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, n_outputs, sched.get(), &sampling.candidates_count);
         }
 
         n_outputs_prev += n_outputs;

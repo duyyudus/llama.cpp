@@ -438,6 +438,7 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
+    llama_sampler_ptr smpl_top_k;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -507,6 +508,7 @@ struct server_slot {
         n_predict_max = -1;
 
         llama_set_sampler(ctx_tgt, id, nullptr);
+        smpl_top_k.reset();
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2340,7 +2342,16 @@ private:
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                // Keep CPU sampling and speculative rejection, but transfer only the top-k candidates.
+                const auto & p = task.params.sampling;
+                slot.smpl_top_k.reset();
+                if (spec && task.type == SERVER_TASK_TYPE_COMPLETION && params_base.n_parallel == 1 &&
+                        params_base.split_mode == LLAMA_SPLIT_MODE_LAYER && llama_model_n_devices(model_tgt) > 1 &&
+                        p.n_probs == 0 && common_grammar_value(p.grammar).empty() &&
+                        !p.grammar_lazy && !p.reasoning_control && p.reasoning_budget_tokens < 0) {
+                    slot.smpl_top_k.reset(llama_sampler_init_top_k_prefix(model_tgt, common_sampler_get(slot.smpl.get())));
+                }
+                llama_set_sampler(ctx_tgt, slot.id, slot.smpl_top_k.get());
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
