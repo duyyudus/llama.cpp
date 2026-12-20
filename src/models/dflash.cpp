@@ -653,9 +653,40 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     return cur;
 }
 
+// with split mode tensor each device has only a part of the vocabulary, but the draft heads and samplers need whole rows
+// the scheduler copies the full logits when they are read on another backend: the draft device, or the CPU if the draft is split too
+static ggml_tensor * gather_split_logits(const llm_graph_context & g, const llama_model & model, const ggml_tensor * output, ggml_tensor * logits) {
+    if (output->buffer == nullptr) {
+        return logits;
+    }
+    ggml_backend_dev_t dev_head = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer));
+    if (dev_head == nullptr || ggml_backend_dev_type(dev_head) != GGML_BACKEND_DEVICE_TYPE_META) {
+        return logits;
+    }
+
+    ggml_backend_t backend = g.backend_cpu;
+
+    ggml_backend_dev_t dev = model.dev_output();
+    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+            ggml_backend_t cand = ggml_backend_sched_get_backend(g.sched, i);
+            if (ggml_backend_get_device(cand) == dev) {
+                backend = cand;
+                break;
+            }
+        }
+    }
+
+    logits = ggml_cont(g.ctx0, logits);
+    ggml_backend_sched_set_tensor_backend(g.sched, logits, backend);
+
+    return logits;
+}
+
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
+    cur = gather_split_logits(*this, model, output, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

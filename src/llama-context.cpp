@@ -1775,6 +1775,11 @@ bool llama_context::supports_embd_row() const {
         return false;
     }
 
+    // a split target keeps the buffer on the meta backend, a draft that is not split would copy all of it on every decode
+    if (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && cparams.ctx_other->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+
     // one of our backends must be able to read the buffer, e.g. not a draft on another GPU than the target output
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & backend : backends) {
