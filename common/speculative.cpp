@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -1688,6 +1689,14 @@ public:
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
 
+    // Eight and sixteen rows include the anchor token. Keep a fixed shape within each window for graph reuse.
+    static constexpr int short_draft = 7;
+    static constexpr int window = 16;
+    bool adaptive = false;
+    bool long_block = false;
+    int rounds = 0;
+    int reached_short_draft = 0;
+
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
@@ -1706,15 +1715,37 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        const char * env = std::getenv("LLAMA_DFLASH_ADAPTIVE");
+        adaptive = env && std::strcmp(env, "1") == 0 && n_seq == 1 && !params.has_synth() &&
+                   this->params.probabilistic && this->params.n_max == 15 && this->params.n_min <= short_draft;
+        if (adaptive) {
+            LOG_INF("%s: adaptive DFlash2 drafts (7 or 15 tokens)\n", __func__);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            rounds = reached_short_draft = 0;
+            long_block = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id /*seq_id*/, uint16_t n_accepted, bool is_other) override {
+        if (!adaptive || is_other) {
+            return;
+        }
+
+        // Count only DFlash2 rounds. Longer drafts help when verification often reaches token eight.
+        reached_short_draft += n_accepted >= short_draft;
+        if (++rounds == window) {
+            long_block = reached_short_draft >= 2;
+            rounds = reached_short_draft = 0;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1737,7 +1768,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = adaptive && !long_block ? short_draft : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
