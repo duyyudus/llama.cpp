@@ -197,7 +197,7 @@ A hybrid AllReduce was tested and dropped: the internal pipeline for small excha
 
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
-4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2`. Multi-stream speeds are not yet measured with long prompts: the earlier results used short prompts and were removed.
+4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2` (20.8 GB and 19.9 GB).
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
@@ -211,5 +211,17 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
 ```
 
 4 x 256k: use `-c 1048576 -ts 31,22` and replace `-mmdev CUDA1` with `--no-mmproj-offload`. Uses 22.4 GB and 23.0 GB, images are slower on the CPU.
+
+### Long-prompt set with 1, 2 and 4 streams
+
+Measured 2026-12-21 with the launch line above and only `-np` changed, at temperature 1.0. The 8 requests of the long-prompt set (see the details block above) went through N parallel clients, so N slots were busy until the queue was empty. Overall is all generated tokens over the wall time for the 8 requests, prefill included. Steady decode is the total decode rate while all N streams decoded and no prompt was read. SM is the `nvidia-smi dmon` SM activity in that time, sampled every second.
+
+| Streams | Wall time | Overall, tok/s | Steady decode, tok/s | Decode per stream | SM 4090 | SM 3090 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `-np 1` | 286.8 s | 57.1 | 75.6 | 75.6 | 52% | 48% |
+| `-np 2` | 214.1 s | 76.5 | 97.8 | 48.9 | 43% | 58% |
+| `-np 4` | 170.9 s | 95.9 | 129.2 | 32.3 | 36% | 62% |
+
+Four streams give 1.7x the decode rate of one stream, but each stream decodes at less than half the speed. Neither GPU is fully used in decode, at any stream count. Layer split runs the 4090 layers and then the 3090 layers, and the two only overlap when a batch is cut into more than one micro-batch. A decode batch of N x (1 + 7 draft tokens) is far below `-ub 512`, so the GPUs take turns. The 3090 becomes the slower half as the batch grows. While a prompt is read alone, both GPUs show 80% to 88%. Draft acceptance stayed at about 3.1 tokens per round. Use more streams for several clients at the same time, not to make one chat faster.
 
 Not tested: several instances running at the same time.
