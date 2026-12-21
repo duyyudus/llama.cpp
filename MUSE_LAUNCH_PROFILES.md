@@ -87,13 +87,20 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
 
 For 512k use `-c 524288`. It fits, but the 4090 is nearly full: 23,457 MiB of 24,564, and 19,277 MiB on the 3090, including the vision projector and after a 419k prompt. At temperature 1.0 with the batched top-k patch, a 25k prompt gave prefill 3080 tok/s and decode 64 tok/s. A 419k prompt gave prefill 1872 tok/s and decode 52 tok/s (single runs).
 
-### Adaptive DFlash2 for generating new code
+### Draft length at long context
 
-With commit 2875dc73a, use the 38,15 launch line above with `LLAMA_DFLASH_ADAPTIVE=1` before the command and change `--spec-draft-n-max 7` to `--spec-draft-n-max 15`. Keep `-np 1` and probabilistic draft sampling. The startup log should show `adaptive DFlash2 drafts (7 or 15 tokens)`. Omit the environment variable to use fixed drafts.
+Measured 2026-12-21 with the long-prompt set (see the long-prompt comparison below): 8 requests of 25k to 31k tokens, `xhigh`, 2048 output tokens, temperature 1.0. Each profile used its launch line with only the draft settings changed. Adaptive means `LLAMA_DFLASH_ADAPTIVE=1` and `--spec-draft-n-max 15`, which switches between 7 and 15 draft tokens. Decode is in tok/s, combined over the 8 requests. Prefill did not change (about 3060 tok/s on 38,15 and 3300 on 18,35).
 
-The engine starts each request at 7 draft tokens. Every 16 DFlash2 rounds, it switches to 15 for the next window if the target accepted at least 7 draft tokens in at least two rounds. Otherwise it uses 7. N-gram rounds do not count. This also applies at temperature 0. The maximum and minimum draft settings still apply.
+| Profile | Drafts | Decode | Time per request | Tokens per round | Time per round |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Layer split 38,15 | Fixed 7 | 75.0 | 36.4 s | 3.04 | 39.7 ms |
+| Layer split 38,15 | Fixed 15 | 76.7 | 35.8 s | 3.38 | 43.3 ms |
+| Layer split 38,15 | Adaptive | 74.3 | 36.6 s | 3.12 | 41.2 ms |
+| Reversed 18,35 | Fixed 7 | 77.5 | 34.8 s | 3.11 | 39.8 ms |
+| Reversed 18,35 | Fixed 15 | 70.8 | 37.4 s | 3.08 | 42.7 ms |
+| Reversed 18,35 | Adaptive | 79.6 | 34.2 s | 3.33 | 41.4 ms |
 
-Not yet measured with long `xhigh` prompts. The earlier gains came from short low-effort prompts only. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
+At long context the draft length changes decode by only a few percent, and no setting wins on both profiles. Longer drafts make each round 2 to 4 ms slower, and the target accepts few more tokens. Reversed with adaptive drafts was the fastest run, 2.7% ahead of reversed with fixed 7, but a different answer can move decode by several percent, so this lead is not certain. The launch lines keep fixed 7 draft tokens and do not use adaptive drafts. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
 
 ### Engine optimization for speculative decoding
 
