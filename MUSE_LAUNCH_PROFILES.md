@@ -89,7 +89,7 @@ For 512k use `-c 524288`. It fits, but the 4090 is nearly full: 23,457 MiB of 24
 
 ### Draft length at long context
 
-Measured 2026-12-21 with the long-prompt set (see the long-prompt comparison below): 8 requests of 25k to 31k tokens, `xhigh`, 2048 output tokens, temperature 1.0. Each profile used its launch line with only the draft settings changed. Adaptive means `LLAMA_DFLASH_ADAPTIVE=1` and `--spec-draft-n-max 15`, which switches between 7 and 15 draft tokens. Decode is in tok/s, combined over the 8 requests. Prefill did not change (about 3060 tok/s on 38,15 and 3300 on 18,35).
+Measured 2026-12-21 with the long-prompt set (see the long-prompt comparison below): 8 requests of 25k to 31k tokens, `xhigh`, 2048 output tokens, temperature 1.0. Each profile used its launch line with only the draft settings changed. Adaptive means `LLAMA_DFLASH_ADAPTIVE=1` and `--spec-draft-n-max 15` from commit 2875dc73a, which switched between 7 and 15 draft tokens. It was reverted after these results. Decode is in tok/s, combined over the 8 requests. Prefill did not change (about 3060 tok/s on 38,15 and 3300 on 18,35).
 
 | Profile | Drafts | Decode | Time per request | Tokens per round | Time per round |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -100,7 +100,7 @@ Measured 2026-12-21 with the long-prompt set (see the long-prompt comparison bel
 | Reversed 18,35 | Fixed 15 | 70.8 | 37.4 s | 3.08 | 42.7 ms |
 | Reversed 18,35 | Adaptive | 79.6 | 34.2 s | 3.33 | 41.4 ms |
 
-At long context the draft length changes decode by only a few percent, and no setting wins on both profiles. Longer drafts make each round 2 to 4 ms slower, and the target accepts few more tokens. Reversed with adaptive drafts was the fastest run, 2.7% ahead of reversed with fixed 7, but a different answer can move decode by several percent, so this lead is not certain. The launch lines keep fixed 7 draft tokens and do not use adaptive drafts. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
+At long context the draft length changes decode by only a few percent, and no setting wins on both profiles. Longer drafts make each round 2 to 4 ms slower, and the target accepts few more tokens. Reversed with adaptive drafts was the fastest run, 2.7% ahead of reversed with fixed 7, but a different answer can move decode by several percent, so this lead is not certain. The launch lines keep fixed 7 draft tokens. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
 
 ### Engine optimization for speculative decoding
 
