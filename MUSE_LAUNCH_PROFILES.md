@@ -13,7 +13,20 @@ Run from the repo root. Sampling defaults (temp 1.0, top_p 0.95, top_k 64) come 
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 M=models/Muse-Glimmer-1.5-30B-GGUF
+EXTRA="--cache-ram 32768 -cms 2048 -sps 0.5"
 ```
+
+### Extra args for prompt cache reuse
+
+Every launch line below ends with `$EXTRA`. These args make the server read a prompt again less often, for example when you switch between chats. Their effect is not yet measured.
+
+- `--cache-ram 32768`: keeps up to 32 GiB of slot states in host RAM (default 8 GiB). When a chat comes back, the server loads its state instead of reading the prompt again. Two servers that run at the same time use up to 64 GiB together.
+- `-cms 2048`: makes context checkpoints at least 2048 tokens apart (default 8192). The model uses sliding-window attention on 39 of 52 layers, so when a prompt changes, the server can only roll back to a checkpoint. Closer checkpoints mean fewer tokens to read again. The server does not make checkpoints after an image.
+- `-sps 0.5`: a request reuses a busy slot only if at least half of its prompt matches (default 0.1). Chats that share only a long system prompt then go to a free slot and do not replace each other. With `-np 1` it has no effect.
+
+Optional: `--cache-disk <dir>` (experimental) saves states dropped from RAM to disk and keeps them after a restart. `-lv 4` logs why each prompt is read again ("forcing full prompt re-processing", "restored context checkpoint", "removing oldest entry").
+
+Do not use `--swa-full`: it removes the rollback limit, but needs about 39 KiB more per token (about 5 GB at 128k).
 
 ## PRO 5000: NVFP4, 4 streams x 512k (port 8081)
 
@@ -27,7 +40,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
   -sm none -ngl all -ub 512 -fa on -fit off \
   -c 2097152 -np 4 --jinja \
-  --host 127.0.0.1 --port 8081
+  --host 127.0.0.1 --port 8081 $EXTRA
 ```
 
 `ngram-mod` drafts by copying text from the context. It helped file edits and did not change new code in short-prompt tests. It is not yet measured on long prompts.
@@ -52,7 +65,7 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
   -dev CUDA0 -sm none -ngl all -ub 512 -fa on -fit off \
   -c 262144 -np 1 --jinja \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
 ## 3090: Q4, 256k, mmproj on the CPU (port 8082)
@@ -67,7 +80,7 @@ CUDA_VISIBLE_DEVICES=2 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
   -sm none -ngl all -ub 512 -fa on -fit off \
   -c 262144 -np 1 --jinja \
-  --host 127.0.0.1 --port 8082
+  --host 127.0.0.1 --port 8082 $EXTRA
 ```
 
 ## 4090 + 3090: Q6, layer split, 128k (port 8080)
@@ -82,7 +95,7 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA1 \
   -ngl all -sm layer -ts 38,15 -b 8192 -ub 512 -fa on -fit off \
   -c 131072 -np 1 --jinja \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
 For 512k use `-c 524288`. It fits, but the 4090 is nearly full: 23,457 MiB of 24,564, and 19,277 MiB on the 3090, including the vision projector and after a 419k prompt. At temperature 1.0 with the batched top-k patch, a 25k prompt gave prefill 3080 tok/s and decode 64 tok/s. A 419k prompt gave prefill 1872 tok/s and decode 52 tok/s (single runs).
@@ -132,7 +145,7 @@ CUDA_VISIBLE_DEVICES=2,1 ./build/bin/llama-server \
   --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 16 --spec-ngram-mod-n-max 96 \
   -ngl all -sm layer -ts 18,35 -b 8192 -ub 512 -fa on -fit off --backend-sampling \
   -c 131072 -np 1 --jinja \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
 Measured 22,987 MiB on the 4090 and 11,583 MiB on the 3090. Use the original split above for larger contexts. The n-gram settings let the server copy shorter matches and propose up to 96 tokens at once. `--backend-sampling` is experimental. The same seed can produce different answers across profiles.
@@ -175,7 +188,7 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
   -ngl all -sm tensor -b 8192 -ub 512 -fa on -fit off \
   -c 131072 -np 1 --jinja \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
 Long-prompt set: prefill 1196 tok/s, decode 82.2 tok/s (see the comparison above).
@@ -194,7 +207,7 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA1 \
   -ngl all -sm layer -ts 35,18 -b 8192 -ub 512 -fa on -fit off \
   -c 524288 -np 4 --jinja \
-  --host 127.0.0.1 --port 8080
+  --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
 4 x 256k: use `-c 1048576 -ts 31,22` and replace `-mmdev CUDA1` with `--no-mmproj-offload`. Uses 22.4 GB and 23.0 GB, images are slower on the CPU.
