@@ -2,7 +2,9 @@
 
 Measured 2026-12-20 on branch `opt/muse-glimmer-1.5-multi-cuda` (3c6cba0a6). Prefill speeds are for a 28k prompt unless stated otherwise.
 
-`--spec-draft-sampling probabilistic` matters at the default temperature 1.0: decode 148 tok/s instead of 117 on the PRO 5000 (8 prompts). Unless noted, single-stream decode speeds were measured at temperature 0, where it makes no difference. Multi-stream decode totals were measured at temperature 1.0 without it.
+Benchmark rule from 2026-12-21: every test uses a prompt of more than 25k tokens at the default `xhigh` reasoning effort. Short and low-effort prompts do not show real work speed, so their results were removed. The three single-stream Q6 profiles on the 4090 + 3090 were measured again with a long-prompt set (see the comparison after the reversed profile). The other decode speeds in the profile headers predate this rule and need a new measurement before you compare profiles.
+
+`--spec-draft-sampling probabilistic` matters at the default temperature 1.0 (measured on short prompts only). Unless noted, single-stream decode speeds were measured at temperature 0, where it makes no difference. Multi-stream decode totals were measured at temperature 1.0 without it.
 
 Run from the repo root. Sampling defaults (temp 1.0, top_p 0.95, top_k 64) come from the GGUF, no flags needed. Clients should not send temperature 0: Q4 got stuck repeating a 240k prompt.
 
@@ -28,14 +30,7 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8081
 ```
 
-`ngram-mod` drafts by copying text from the context. Coding mix, one stream, temperature 1.0: decode 204 tok/s with it, 182 without (file edits 315 vs 210, new code 176 vs 177). With 4 busy streams it works but the total output speed does not improve (301 vs 303 tok/s new code, 399 vs 427 file edits), only single edits finish faster.
-
-Short coding mix on the 24 GB cards, decode speed (answers capped at 1800 tokens, which favors file edits), old flags -> `ngram-mod` + `probabilistic`:
-
-- Q4 on the 4090: 129 -> 194 tok/s (new code 120 -> 128)
-- Q4 on the 3090: 152 tok/s with the new flags (new code 108)
-- Q6 layer split: 92 -> 121 tok/s (new code 81 -> 88)
-- Q6 tensor split: 133 tok/s with the new flags (new code 94), but prefill is about 2.6x slower than layer split
+`ngram-mod` drafts by copying text from the context. It helped file edits and did not change new code in short-prompt tests. It is not yet measured on long prompts.
 
 Thinking defaults to `xhigh`: a 178 line file edit took about 9000 tokens, against 2900 with `"chat_template_kwargs": {"reasoning_effort": "low"}` in the request.
 
@@ -77,7 +72,7 @@ CUDA_VISIBLE_DEVICES=2 ./build/bin/llama-server \
 
 ## 4090 + 3090: Q6, layer split, 128k (port 8080)
 
-Decode 73 tok/s, prefill 3080 tok/s. Uses 18.5 GB and 16.1 GB.
+Long-prompt set: prefill 3070 tok/s, decode 75.0 tok/s. Uses 18.5 GB and 16.1 GB.
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
@@ -98,54 +93,24 @@ With commit 2875dc73a, use the 38,15 launch line above with `LLAMA_DFLASH_ADAPTI
 
 The engine starts each request at 7 draft tokens. Every 16 DFlash2 rounds, it switches to 15 for the next window if the target accepted at least 7 draft tokens in at least two rounds. Otherwise it uses 7. N-gram rounds do not count. This also applies at temperature 0. The maximum and minimum draft settings still apply.
 
-Measured on the 4090 + 3090 with layer split and the batched top-k patch enabled for all runs. Each low-effort request generated 2048 tokens, including reasoning.
-
-Temperature 1.0, the three new-code prompts below:
-
-| Coding workload | Fixed 7, tok/s | Adaptive, tok/s |
-| --- | ---: | ---: |
-| Low, seed 123 | 125.1 | 130.7 |
-| Low, seed 314 | 119.3 | 130.1 |
-| Low, seed 1 | 116.9 | 130.8 |
-| Low, seed 2 | 118.1 | 136.9 |
-| Low, seed 3 | 112.8 | 134.5 |
-| Low, all five seeds combined | 118.3 | 132.6 |
-| Default xhigh, seed 42, 512 tokens | 74.66 | 77.52 |
-
-Over the five seeds, the average round took 38.65 ms with fixed 7 and 41.36 ms with adaptive drafts. Throughput rose because each round emitted 5.48 tokens on average, up from 4.57. The Go prompt gained least. In an earlier run, fixed 15 on seed 123 gave 119.99 tok/s.
-
-Short answers may not gain: with 768 tokens per prompt on seed 123, adaptive gave 92.5 tok/s and fixed 7 gave 99.0 (single run). Short xhigh requests mostly measure reasoning, and the Go prompt slowed down on seed 42. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
-
-Temperature 0, low effort, eight coding prompts (the three below plus five more), one run each:
-
-| Drafts | Decode, tok/s | Time per round, ms | Tokens per round |
-| --- | ---: | ---: | ---: |
-| Fixed 7 | 120.1 | 38.50 | 4.62 |
-| Fixed 15 | 135.0 | 41.82 | 5.65 |
-| Adaptive | 141.1 | 41.58 | 5.87 |
-
-Most of this gain comes from drafting 15 tokens. The lead of adaptive over fixed 15 is uncertain: time per round is almost the same, and the Go prompt accounts for about half of the gap.
+Not yet measured with long `xhigh` prompts. The earlier gains came from short low-effort prompts only. Changing draft lengths changes the random draws and can change the answer at a fixed seed.
 
 ### Engine optimization for speculative decoding
 
 The batched top-k patch (commit 633415297) speeds up the original 38,15 profile after rebuilding llama-server. The launch line above works as written. For eligible single-stream, layer-split speculative completions, the engine selects the top-k logits and token IDs on the output GPU in one batch. The CPU still performs the original sampling and rejection sampling. Requests with logprobs, grammar, reasoning control, or active filters ahead of top-k use the existing path.
 
-Measured against the stock 3c6cba0a6 build on the 4090 + 3090 (CUDA, 300 W limits). All rates are in tok/s, using the prompts below, temperature 1.0, default sampler settings and the original launch line.
+Measured against the stock 3c6cba0a6 build on the 4090 + 3090 (CUDA, 300 W limits). All rates are in tok/s, using the long prompt below, temperature 1.0, default sampler settings and the original launch line.
 
 | Workload | Stock | Patched | Change |
 | --- | ---: | ---: | ---: |
-| Coding, xhigh, 512 tokens, seed 42 | 72.57 | 74.66 | +2.9% |
-| Coding, low, 1024 tokens, seed 123 | 95.63 | 98.63 | +3.1% |
-| File edit, xhigh, 512 tokens | 235.73 | 245.92 | +4.3% |
-| File edit, low, 1024 tokens | 652.62 | 736.68 | +12.9% |
 | 25,372-token prompt, prefill | 3063.8 | 3091.9 | +0.9% |
 | Same long prompt, decode | 63.53 | 65.18 | +2.6% |
 
-The coding tests averaged 39.49 -> 38.38 ms per verification round at xhigh and 39.62 -> 38.42 ms at low reasoning effort. Text and draft acceptance counts matched for every paired benchmark in this table. Equal logits can have a different tie order on the GPU. The 25k prompt had zero graph reallocations, and GPU memory at the end of the run was about 18.5 GB and 16.1 GB.
+Text and draft acceptance counts matched between the paired runs. Equal logits can have a different tie order on the GPU. The 25k prompt had zero graph reallocations, and GPU memory at the end of the run was about 18.5 GB and 16.1 GB.
 
-With `--spec-type draft-dflash` only, the old and new paths gave identical text in six paired requests (three coding prompts, seeds 123 and 314, 512 tokens). With `ngram-mod` on, repeated requests to one server gave different text at the same seed, even on the old path. The likely cause is n-gram state kept between requests. Turn `ngram-mod` off to compare text.
+With `--spec-type draft-dflash` only, the old and new paths gave identical text in six paired short requests. With `ngram-mod` on, repeated requests to one server gave different text at the same seed, even on the old path. The likely cause is n-gram state kept between requests. Turn `ngram-mod` off to compare text.
 
-At `top_k` 128, the largest value the patch accepts, rounds took about 38.4 ms with the patch and 40.8 ms without. One-token requests showed no measurable slowdown.
+The patch accepts `top_k` up to 128.
 
 ## 3090 + 4090: Q6, layer split, 128k for coding (port 8080)
 
@@ -165,43 +130,54 @@ CUDA_VISIBLE_DEVICES=2,1 ./build/bin/llama-server \
 
 Measured 22,987 MiB on the 4090 and 11,583 MiB on the 3090. Use the original split above for larger contexts. The n-gram settings let the server copy shorter matches and propose up to 96 tokens at once. `--backend-sampling` is experimental. The same seed can produce different answers across profiles.
 
-All three columns use layer split and temperature 1.0. The last column changes only `--spec-draft-n-max` on the reversed profile. Rates are in tok/s. The short `xhigh` coding tests mostly measured reasoning. The edit asks the model to repeat a file with one rename, so its speed depends heavily on copying.
+### Long-prompt comparison of the 4090 + 3090 Q6 profiles
 
-| Workload | Original 38,15 | Reversed 18,35 | Reversed with 15 draft tokens |
-| --- | ---: | ---: | ---: |
-| Coding, default `xhigh`, 512 tokens | 72.6 | 72.0 | 72.9 |
-| Coding, low, 1024 tokens, two seeds | 96.4 | 104.2 | 108.0 |
-| File edit, `xhigh`, 512 tokens | 235.5 | 308.0 | 301.8 |
-| File edit, low, 1024 tokens | 651.0 | 686.2 | 844.3 |
-| 25,372-token prompt, prefill | 3086 | 3322 | 3322 |
-| Same long prompt, decode | 63.5 | 63.9 | 63.5 |
+Measured 2026-12-21. Each profile ran the launch line from this file (tensor split from the section below) with the four prompts in the details block, two seeds each, `xhigh` reasoning, 2048 output tokens and temperature 1.0. Prompts were 25,371 to 31,446 tokens. Prefill and decode are combined over the 8 requests. The time is the average for one request, prefill plus decode.
 
-Try `--spec-draft-n-max 15` for low-effort coding and long edits. On the two coding runs it gave 99.7 and 117.7 tok/s, compared with 102.6 and 105.8 at 7. Keep 7 for general use. Each default reasoning and edit result is a single run.
+| Profile | Prefill, tok/s | Decode, tok/s | Decode range | Time per request | Tokens per round | Time per round |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Layer split 38,15 | 3070 | 75.0 | 61.9 - 88.5 | 36.4 s | 3.04 | 39.7 ms |
+| Reversed layer split 18,35 | 3302 | 77.5 | 66.1 - 84.5 | 34.8 s | 3.11 | 39.8 ms |
+| Tensor split | 1196 | 82.2 | 68.3 - 95.1 | 48.2 s | 3.11 | 37.5 ms |
+
+The reversed layer split is the fastest end to end. Tensor split decodes about 6% faster than it, but its prefill takes about 23 s instead of 8 s, so it only wins when an answer is longer than about 20,000 tokens after a 28k prompt. Draft acceptance on these prompts (about 3.1 tokens per round) is much lower than on the short prompts measured before (4.6 to 5.9). Decode depends more on the prompt than on the profile: the review prompt was the slowest and the feature prompt the fastest on every profile.
 
 <details>
-<summary>Reproduce the single-stream comparison</summary>
+<summary>Reproduce the long-prompt comparison</summary>
 
-Warm up each server with "Explain what a stack is." and `max_tokens: 56`. Send each prompt in a separate request to `/v1/chat/completions` with one user message and `cache_prompt: false`. For combined decode, divide the sum of `predicted_n - 1` by the sum of `predicted_ms / 1000` from the response timings.
+Warm up each server with "Explain what a stack is." and `max_tokens: 56`. Send each prompt in a separate request to `/v1/chat/completions` with one user message, `cache_prompt: false`, `max_tokens: 2048` and seeds 42 and 7. Do not set `reasoning_effort`, so the default `xhigh` applies. Restart the server between profiles, because `ngram-mod` keeps state between requests. Combined prefill is the sum of `prompt_n` over the sum of `prompt_ms / 1000`. Combined decode is the sum of `predicted_n - 1` over the sum of `predicted_ms / 1000`. Tokens per round is the `mean len` that the server logs after each request.
 
-Use seed 42 and `max_tokens: 512` for the default reasoning tests, including the long prompt. For low reasoning, set `"chat_template_kwargs": {"reasoning_effort": "low"}` and `max_tokens: 1024`. Use seeds 123 and 314 for the coding prompts and seed 123 for the edit.
+Each prompt is an instruction followed by a source file from c29861af8, cut at the last full line within the byte limit:
 
-1. Implement a thread-safe LRU cache in C++17 with TTL, O(1) lookups, a capacity bound and full unit tests. Provide complete code.
-2. Write a Python JSON parser from scratch with no dependencies. Support escape sequences and detailed error messages. Include tests.
-3. Write a Go package implementing a durable file backed FIFO queue. Include tests for crash recovery and concurrent writers.
-
-For the edit, append a newline and `src/models/muse-glimmer.cpp` to "Return this entire file verbatim with only the function name build_arch_graph changed to make_graph. No explanation."
-
-For the long prompt, append a space and the first 100000 bytes of `common/speculative.cpp` to "Summarize the following C++ code in detail and recommend five changes."
+1. Review (25,371 tokens): "Summarize the following C++ code in detail and recommend five changes. " followed by the first 100000 bytes of `common/speculative.cpp`.
+2. Feature (31,446 tokens): "Add a function to this KV cache that reports, for each sequence id, how many cells it uses and the min and max position it holds. Write the complete implementation, the header changes and a short usage example." and a blank line, followed by all of `src/llama-kv-cache.cpp`.
+3. Bugs (27,754 tokens): "Find the three most likely bugs or race conditions in the following code. For each one, explain the failure and give a corrected code snippet." and a blank line, followed by the first 110000 bytes of `ggml/src/ggml-backend-meta.cpp`.
+4. Tests (26,941 tokens): "Write unit tests that cover the batch splitting and output buffer logic in the following code. Provide complete, compilable code." and a blank line, followed by the first 105000 bytes of `src/llama-context.cpp`.
 
 </details>
 
+## 4090 + 3090: Q6, tensor split, 128k (port 8080)
+
+Both GPUs hold half of every weight matrix and run at the same time, so decode is faster at long context. Prefill is much slower than layer split because the GPUs exchange data over PCIe through host memory twice per layer. The 3090 runs at PCIe x4 and the GPUs have no P2P. Uses 17.9 GB and 16.2 GB.
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA1 \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
+  -ngl all -sm tensor -b 8192 -ub 512 -fa on -fit off \
+  -c 131072 -np 1 --jinja \
+  --host 127.0.0.1 --port 8080
+```
+
+Long-prompt set: prefill 1196 tok/s, decode 82.2 tok/s (see the comparison above).
+
+A hybrid AllReduce was tested and dropped: the internal pipeline for small exchanges (decode and verify), NCCL for large ones (prefill). It made plain llama-bench decode about 4% faster (48.7 against 47.0 tok/s at 24k depth) with the same prefill. On the review prompt, 512 output tokens, it gave prefill 1201 against 1204 and decode 71.1 against 75.6 tok/s, because a different answer got lower draft acceptance (2.46 against 2.81 tokens per round). With prefill this slow, tensor split does not pay off for long prompts anyway. Not yet measured: `-ub 2048`, which raised llama-bench prefill from about 1200 to 1550 tok/s.
+
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
-4 x 128k: decode 70 tok/s with one stream, 137 tok/s total with four. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2` (decode 103 tok/s total).
-
-For four busy streams, try `--spec-draft-n-max 5` on the layer split below. With probabilistic drafting, 5 draft tokens gave 141 tok/s end to end, 3 gave 138 and 7 gave 129.
-
-These rates include prefill and the wait for the last request. Each run used the three coding prompts above and one database question sent together, 384 output tokens each, temperature 1.0, seed 42, default reasoning.
+4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2`. Multi-stream speeds are not yet measured with long prompts: the earlier results used short prompts and were removed.
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
@@ -214,6 +190,6 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8080
 ```
 
-4 x 256k: use `-c 1048576 -ts 31,22` and replace `-mmdev CUDA1` with `--no-mmproj-offload`. Decode 140 tok/s total with four streams. Uses 22.4 GB and 23.0 GB, images are slower on the CPU.
+4 x 256k: use `-c 1048576 -ts 31,22` and replace `-mmdev CUDA1` with `--no-mmproj-offload`. Uses 22.4 GB and 23.0 GB, images are slower on the CPU.
 
 Not tested: several instances running at the same time.
