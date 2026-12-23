@@ -49,10 +49,25 @@ Tried and dropped:
 
 The PRO 5000 reads at most 1237 GB/s in a raw read test. The output head reaches 1203 GB/s, so the kernel is close to the limit. The remaining loss is a few microseconds per launch.
 
+### Q4 against Q8 verification
+
+Measured 2026-12-23 on the PRO 5000. Two long prompts were read once with the default precision. Then 1536 tokens of xhigh output per prompt, sampled from the model, were replayed from that state. Each row is the mean over both prompts, against eight-row Q8 verification. Sampling difference is the total variation distance between the top_k 64, top_p 0.95 distributions at temperature 1.0.
+
+| Replay | Mean KL | Same top token | Sampling difference |
+| --- | ---: | ---: | ---: |
+| 32 rows, Q8 | 0.0005 | 99.4% | 0.7% |
+| 65 rows, Q8 | 0.0005 | 99.4% | 0.7% |
+| 32 rows, default (FFN Q4) | 0.0122 | 95.2% | 3.8% |
+| 65 rows, default (FFN Q4) | 0.0115 | 95.5% | 3.6% |
+| 8 rows after a Q8 prefill | 0.0118 | 96.3% | 3.2% |
+
+The precision causes the difference, not the batch size. It is about as large as the effect of Q4 prefill. This is the distance from Q8, not a measure of answer quality. `GGML_CUDA_MMQ_PREC=q8` is not a good fix: prefill fell from 3310 to 1870 tok/s.
+
 ## Priorities
 
-1. Fix Q8 verification above 24 rows.
-2. For more single-stream speed, use a better draft model. More kernel work has little left to gain.
+1. Keep one-stream verification at 24 rows or fewer with `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16`. The default minimum of 48 would drop shorter matches. Up to three streams with seven drafts also fit, if no prompt is read in the same batch and no long `ngram-mod` draft is used.
+2. Fix Q8 verification above 24 rows only if four or more streams become common.
+3. For more single-stream speed, use a better draft model. More kernel work has little left to gain.
 
 ## Allowed optimizations
 

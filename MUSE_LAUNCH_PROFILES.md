@@ -38,12 +38,15 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
   --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
+  --spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16 \
   -sm none -ngl all -ub 512 -fa on -fit off \
   -c 2097152 -np 4 --jinja \
   --host 127.0.0.1 --port 8081 $EXTRA
 ```
 
 `ngram-mod` drafts by copying text from the context. It helped file edits and did not change new code in short-prompt tests. It is not yet measured on long prompts.
+
+The `ngram-mod` limits keep verification at 24 tokens or fewer with one active stream. Larger batches use 4-bit FFN activations, see [MUSE_NVFP4_OPT.md](MUSE_NVFP4_OPT.md). The limits make copying slower: 293 against 337 tok/s when the model had to repeat 120 lines of a 31k token prompt (one run each, one stream). The speeds above were measured without these limits.
 
 Thinking defaults to `xhigh`: a 178 line file edit took about 9000 tokens, against 2900 with `"chat_template_kwargs": {"reasoning_effort": "low"}` in the request.
 
