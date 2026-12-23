@@ -730,16 +730,41 @@ static __device__ __forceinline__ void mmq_few_write_back(
 
 #endif // defined(CP_ASYNC_AVAILABLE)
 
+// The MUL_MATs of a group, matrix m owns the blocks [m > 0 ? block_end[m - 1] : 0, block_end[m]).
+struct mmq_few_group_args {
+    const char  * x[MMQ_FEW_MAX_GROUP_SIZE];
+    const float * x_scale[MMQ_FEW_MAX_GROUP_SIZE];
+    void        * dst[MMQ_FEW_MAX_GROUP_SIZE];
+    int64_t       stride_row_x[MMQ_FEW_MAX_GROUP_SIZE];
+    int           nrows_x[MMQ_FEW_MAX_GROUP_SIZE]; // also the column stride of dst, which is contiguous
+    int           block_end[MMQ_FEW_MAX_GROUP_SIZE];
+    int           n;
+};
+
+static __device__ __forceinline__ const mmq_few_group_args & mmq_few_group(const mmq_few_group_args & group) {
+    return group;
+}
+
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+// group: empty or one mmq_few_group_args, which replaces the src0 and dst arguments.
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, typename... group_t>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
-        const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
+        const int nunits, int nrows_x, const int ncols_dst, int64_t stride_row_x, int stride_col_dst,
         const int channel_ratio, const int64_t stride_channel_x, const int stride_channel_dst,
         const int sample_ratio, const int64_t stride_sample_x, const int stride_sample_dst, const bool x_is_constant, const int * pairs,
-        const ggml_type type_dst) {
+        const ggml_type type_dst, group_t... group) {
+    constexpr bool is_group = sizeof...(group_t) > 0;
+    static_assert(sizeof...(group_t) <= 1 && !(is_group && (has_ids || fp4)), "few-row groups take one mmq_few_group_args, no ids and no 4-bit src1");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_BLACKWELL
+    // groups only run on Blackwell, see ggml_cuda_mul_mat_q_few_group_supported
+    if constexpr (is_group) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_BLACKWELL
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int nwarps    = MMQ_FEW_NWARPS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -766,8 +791,24 @@ static __global__ void mul_mat_q_few(
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
 
+    int block0 = 0; // first block of the matrix
+    if constexpr (is_group) {
+        const mmq_few_group_args & args = mmq_few_group(group...);
+        int m = 0;
+        while (m < args.n - 1 && int(blockIdx.x) >= args.block_end[m]) {
+            ++m;
+        }
+        block0         = m > 0 ? args.block_end[m - 1] : 0;
+        x              = args.x[m];
+        x_scale        = args.x_scale[m];
+        dst            = args.dst[m];
+        stride_row_x   = args.stride_row_x[m];
+        nrows_x        = args.nrows_x[m];
+        stride_col_dst = args.nrows_x[m];
+    }
+
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
-    const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
+    const int  row0_blk = (blockIdx.x - block0)*(ksplit ? nrows : nwarps*nrows);
     const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
     const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
     const int  iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
@@ -1358,6 +1399,45 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
         (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
 }
 
+// one matrix per dst, all with the same src1 and a 16 row tile
+template <ggml_type type, int ncg>
+static void launch_mul_mat_q_few_group(ggml_tensor * const * dsts, const int n, const int4 * src1_q, cudaStream_t stream) {
+    const ggml_tensor * src1 = dsts[0]->src[1];
+
+    const int nunits = src1->ne[0] / QK_K;
+    GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, 1, false) == 0);
+
+    mmq_few_group_args args = {};
+    bool x_is_constant = true;
+    int  nblocks       = 0;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * src0    = dsts[i]->src[0];
+        const ggml_tensor * x_scale = ggml_get_src_scale(dsts[i], 0);
+        nblocks += (src0->ne[1] + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
+        args.x[i]            = (const char *) src0->data;
+        args.x_scale[i]      = x_scale ? (const float *) x_scale->data : nullptr;
+        args.dst[i]          = dsts[i]->data;
+        args.stride_row_x[i] = src0->nb[1];
+        args.nrows_x[i]      = src0->ne[1];
+        args.block_end[i]    = nblocks;
+        x_is_constant        = x_is_constant && mmq_few_is_constant(src0);
+    }
+    args.n = n;
+
+    const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, 1, false);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, 1, false, false, mmq_few_group_args>), nbytes_shared);
+
+    const dim3 block_nums(nblocks, 1, 1);
+    const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, 1, false, false, mmq_few_group_args>, params,
+        (const char *) nullptr, src1_q, (const float *) nullptr, (const float *) nullptr, (void *) nullptr,
+        nunits, 0, (int) src1->ne[1], (int64_t) 0, 0,
+        1, (int64_t) 0, 0,
+        1, (int64_t) 0, 0, x_is_constant, (const int *) nullptr, GGML_TYPE_F32, args);
+}
+
 static int mmq_few_ncg(const int64_t ncols) {
     return (ncols + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
 }
@@ -1632,6 +1712,39 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+bool ggml_cuda_mul_mat_q_few_group_supported(const ggml_type type, const int cc) {
+    return type == GGML_TYPE_NVFP4 && blackwell_mma_available(cc) && cc < GGML_CUDA_CC_RUBIN;
+}
+
+bool ggml_cuda_mul_mat_q_few_groupable(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    return ggml_cuda_mul_mat_q_few_group_supported(src0->type, cc) && dst->src[1]->ne[1] <= MMQ_FEW_NCOLS &&
+        !mmq_few_use_fp4(src0->type, ggml_prec_get_src(dst, 1), cc);
+}
+
+void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_ASSERT(n >= 1 && n <= MMQ_FEW_MAX_GROUP_SIZE);
+
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    const int64_t       ne10 = src1->ne[0];
+    const int64_t       ne11 = src1->ne[1];
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && ne10 % QK_K == 0);
+    GGML_ASSERT(ne11 <= MMQ_FEW_NCOLS && src1->ne[2] == 1 && src1->ne[3] == 1);
+
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * src0 = dsts[i]->src[0];
+        GGML_ASSERT(dsts[i]->src[1] == src1 && src0->type == GGML_TYPE_NVFP4 && ggml_is_matrix(src0) && src0->nb[0] == ggml_type_size(src0->type));
+        GGML_ASSERT(dsts[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(dsts[i]) && dsts[i]->ne[0] == src0->ne[1]);
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), ne10/QK_K*MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(GGML_TYPE_NVFP4), /*nvfp4_order =*/ true,
+        ne10, ne10, ne10*ne11, ne10*ne11, ne11, 1, 1, stream);
+    launch_mul_mat_q_few_group<GGML_TYPE_NVFP4, 1>(dsts, n, src1_q.get(), stream);
+}
+
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {
@@ -1769,6 +1882,21 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
     return false;
+}
+
+bool ggml_cuda_mul_mat_q_few_group_supported(const ggml_type type, const int cc) {
+    GGML_UNUSED_VARS(type, cc);
+    return false;
+}
+
+bool ggml_cuda_mul_mat_q_few_groupable(const ggml_tensor * dst, const int cc) {
+    GGML_UNUSED_VARS(dst, cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_UNUSED_VARS(ctx, dsts, n);
+    GGML_ABORT("few-row MMQ is not supported on MUSA");
 }
 
 #endif // !defined(GGML_USE_MUSA)

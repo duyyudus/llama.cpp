@@ -2658,7 +2658,8 @@ struct test_mul_mat_group : public test_case {
         for (size_t i = 0; i < nm; ++i) {
             ggml_tensor * src1 = other_src1 && i == nm - 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n) : x;
             ggml_tensor * w    = w_view && i == nm/2 ? w_view : ggml_new_tensor_2d(ctx, types[i], k, rows[i]);
-            outs.push_back(ggml_mul_mat(ctx, w, src1));
+            ggml_tensor * s    = ggml_needs_scale(types[i]) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1) : nullptr;
+            outs.push_back(ggml_mul_mat_ext(ctx, w, src1, s, nullptr));
             // expanded one at a time so that the MUL_MATs are consecutive nodes
             if (mode == MODE_TEST) {
                 ggml_build_forward_expand(gf, outs.back());
@@ -4813,6 +4814,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, n, false, true));
         test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q4_K), 1024, n, false, true));
     }
+    // NVFP4 with a weight scale: a few-row quantized mat-mul group for up to 8 columns on GPUs that have it
+    for (int64_t n : { 1, 6, 7, 8, 9 }) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(4, GGML_TYPE_NVFP4), 2048, n));
+    }
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(4, GGML_TYPE_NVFP4), 6656, 8));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(10, GGML_TYPE_NVFP4), 2048, 8));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_NVFP4), 2048, 8, true));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_NVFP4), 2048, 8, false, true));
+    test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4 }, 2048, 8));
     // no graph_optimize here: an F16 weight in between leaves no group, a last MUL_MAT on another src1 stays out, n > 8 leaves the mat-vec path
     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, 1024, 1));
     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(2, GGML_TYPE_Q8_0), 1024, 1, true));

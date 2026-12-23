@@ -2172,6 +2172,69 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+// a MUL_MAT that a few-row MMQ group may take, by checks that do not depend on the batch size or GGML_TENSOR_FLAG_COMPUTE
+static bool ggml_cuda_mul_mat_q_few_group_candidate(const ggml_tensor * node, const int cc) {
+    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32 ||
+            ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    // exactly one scalar weight scale; the src1 scale is not read, like in ggml_cuda_mul_mat
+    for (int s = 4; s < GGML_MAX_SRC; ++s) {
+        if (node->src[s]) {
+            return false;
+        }
+    }
+    const ggml_tensor * scale = ggml_get_src_scale(node, 0);
+    if (!scale || scale->type != GGML_TYPE_F32 || ggml_nelements(scale) != 1) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_backend_buffer_t buf = (src0->view_src ? src0->view_src : src0)->buffer;
+    return ggml_cuda_mul_mat_q_few_group_supported(src0->type, cc) && ggml_is_matrix(src0) && buf &&
+        ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+}
+
+// consecutive MUL_MATs on one src1 in the few-row MMQ path: src1 is quantized once, all MUL_MATs run in one launch
+static int ggml_cuda_try_fuse_mul_mat_q_few_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+
+    ggml_tensor * const * nodes = cgraph->nodes + i;
+    const ggml_tensor *   src1  = nodes[0]->src[1];
+    if (!cuda_ctx->stream_context().concurrent_events.empty() || !ggml_is_contiguous(src1) || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+
+    const auto groupable = [&](const ggml_tensor * node) {
+        if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
+                !ggml_cuda_mul_mat_q_few_group_candidate(node, cc)) {
+            return false;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        return ggml_is_contiguous(node) && src0->ne[0] == src1->ne[0] && node->ne[0] == src0->ne[1] && node->ne[1] == src1->ne[1] &&
+            node->ne[0] <= INT32_MAX / MMQ_FEW_MAX_GROUP_SIZE &&
+            ggml_cuda_mul_mat_q_few_groupable(node, cc) && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
+    };
+
+    int n = 0;
+    while (n < MMQ_FEW_MAX_GROUP_SIZE && i + n < cgraph->n_nodes && groupable(nodes[n])) {
+        ++n;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    int out_nodes[MMQ_FEW_MAX_GROUP_SIZE];
+    for (int k = 0; k < n; ++k) {
+        out_nodes[k] = i + k;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, out_nodes, n, src1, /*check_inputs =*/ true)) {
+        return 0;
+    }
+
+    ggml_cuda_mul_mat_q_few_group(*cuda_ctx, nodes, n);
+    return n - 1;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2198,7 +2261,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
+    // a scaled matmul only takes part in the gate/up/GLU fusion and the few-row MMQ group, which pass its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
@@ -2597,6 +2660,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (scaled_mm) {
+        if (node->op == GGML_OP_MUL_MAT) {
+            return ggml_cuda_try_fuse_mul_mat_q_few_group(cuda_ctx, cgraph, i);
+        }
         return 0;
     }
 
@@ -3020,14 +3086,22 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 static constexpr int MMVQ_GROUP_LOOKAHEAD = 80;
 
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    if (!ggml_cuda_mul_mat_vec_q_group_supported(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!ggml_cuda_mul_mat_vec_q_group_supported(cc)) {
         return false;
     }
+
+    static_assert(MMQ_FEW_MAX_GROUP_SIZE == MMVQ_MAX_GROUP_SIZE);
+    // 0: no candidate, 1: MMVQ group, 2: few-row MMQ group
+    const auto group_kind = [cc](const ggml_tensor * node) {
+        return ggml_cuda_mul_mat_vec_q_group_candidate(node) ? 1 : ggml_cuda_mul_mat_q_few_group_candidate(node, cc) ? 2 : 0;
+    };
 
     bool grouped = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
-        if (!ggml_cuda_mul_mat_vec_q_group_candidate(node) || ggml_cuda_mul_mat_fused_with_next(cgraph, i)) {
+        const int kind = group_kind(node);
+        if (kind == 0 || ggml_cuda_mul_mat_fused_with_next(cgraph, i)) {
             continue;
         }
         int n = 1;
@@ -3037,7 +3111,7 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
             if (cand->op == GGML_OP_SOFT_MAX || cand->op == GGML_OP_MUL_MAT_ID) {
                 break;
             }
-            if (cand->src[1] != node->src[1] || !ggml_cuda_mul_mat_vec_q_group_candidate(cand) ||
+            if (cand->src[1] != node->src[1] || group_kind(cand) != kind ||
                     ggml_cuda_mul_mat_fused_with_next(cgraph, j) || !ggml_cuda_can_move_before(cgraph, i + n, j)) {
                 continue;
             }
