@@ -263,6 +263,37 @@ WikiText-2 (`wiki.test.raw`) perplexity and KL-divergence against single-GPU PRO
 
 Both GPUs run at PCIe x8 (29 GB/s on PRO 5000, 13 GB/s on 4090) with no P2P. Remaining bottlenecks are hardware ceilings: RTX 4090 VRAM bandwidth on `mul_mat_q_few` (~90-95% peak) and PCIe Gen4 x8 bandwidth on `wo` prefill AllReduce and decode AR (~18.5 us/call).
 
+## PRO 5000 + 4090: Q6, tensor split, 4 streams x 512k (port 8081)
+
+4 x 512k (`-c 2097152 -np 4`) uses ~26.7 GiB of F16 KV cache. Because `n_head_kv = 2`, tensor split always divides the KV cache 50/50 (~13.4 GiB per GPU) regardless of `-ts`, which limits the RTX 4090 weight share to 30-34%. Adding `--spec-draft-n-ubatch 64` prevents the DFlash draft context from reserving a full-ubatch META compute buffer on the 4090 via the shared `lm_head` (~356 MiB saved at `-ub 512`, ~764 MiB at `-ub 1024`), unlocking `-ts 66,34 -ub 512` (peak 36.4 / 23.6 GiB) or `-ts 70,30 -ub 1024` (peak 37.8 / 23.9 GiB). Use `-ts 68,32 -ub 512 --spec-draft-n-ubatch 64` (loaded 36.6 / 22.9 GiB) for extra 4090 VRAM headroom.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA0 \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
+  --spec-draft-n-ubatch 64 \
+  -ngl all -sm tensor -ts 66,34 -b 8192 -ub 512 -fa on -fit off \
+  -c 2097152 -np 4 --jinja \
+  --host 127.0.0.1 --port 8081 $EXTRA
+```
+
+For faster cold prefill and shorter end-to-end 4-stream wall time, change `-ts 66,34 -ub 512` to `-ts 70,30 -ub 1024` (keeps `--spec-draft-n-ubatch 64`).
+
+Measured 2026-12-23 at `-c 2097152 -np 4` (`xhigh`, temperature 1.0, seed 42, without `ngram-mod`, 0 graph reallocs across all runs). Cold 4-stream runs all four long prompts concurrently (`feature`, `review`, `bugs`, `tests`: 111.5k prompt tokens + 4 x 2048 output tokens). Pure 4-stream decode primes all four slots (`25k-31k` cached KV each, `prompt_n = 1`) and decodes 4 x 2048 tokens simultaneously; `4-act ms/rd` is the round time of the first-finishing stream (100% overlapped with all 4 slots active), and steady decode is the mean sum of server `tg_3s` while all 4 slots decode:
+
+| Setup (`-c 2097152 -np 4`) | 4-stream cold wall | 4-stream cold eff pp | 4-act decode, ms/rd | 4-act steady decode, tok/s | 1-stream feature (pp / ms/rd / tg) | Peak VRAM (PRO 5000 / 4090) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| Patched TP `-ts 66,34 -ub 512 --spec-draft-n-ubatch 64` | 77.5 s | 2614 | 48.2 ms | 254.3 | 2612 / 23.7 ms / 143.9 | 36.4 / 23.6 GiB |
+| Patched TP `-ts 70,30 -ub 1024 --spec-draft-n-ubatch 64` | 73.5 s | 2723 | 48.9 ms | 237.0 | 2719 / 24.2 ms / 141.2 | 37.8 / 23.9 GiB |
+| Patched TP `-ts 70,30 -ub 512` | 76.0 s | 2712 | 49.0 ms | 239.5 | 2590 / 24.1 ms / 142.8 | 37.5 / 23.5 GiB |
+| NCCL AR TP `-ts 70,30 -ub 512` (`AR=nccl`, no overlap/scratch) | 82.1 s | 2402 | 51.6 ms | 237.6 | 2401 / 25.4 ms / 136.5 | 37.8 / 23.7 GiB |
+| Single PRO 5000 (`-sm none -ub 512`) | 87.1 s | 2189 | 54.6 ms | 222.9 | 2206 / 29.3 ms / 113.8 | 58.3 / 0.0 GiB |
+| Layer split (`-sm layer -ts 36,17 -ub 512`) | 93.7 s | 2276 | 62.0 ms | 200.7 | 2362 / 33.0 ms / 103.5 | 42.6 / 20.0 GiB |
+
+At 4 x 512k, patched tensor split beats both a single PRO 5000 (+23.6% faster 1-stream decode round, +13.4% faster 4-stream decode round, 15.7% shorter cold wall at `-ub 1024`) and layer split, while matching or exceeding the single-PRO-5000 NVFP4 4 x 512k decode speeds above (143 tok/s 1-stream, 229 tok/s 4-stream) at Q6_K_XL.
+
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
 4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2` (20.8 GB and 19.9 GB).
