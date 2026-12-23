@@ -63,6 +63,27 @@ Measured 2026-12-23 on the PRO 5000. Two long prompts were read once with the de
 
 The precision causes the difference, not the batch size. It is about as large as the effect of Q4 prefill. This is the distance from Q8, not a measure of answer quality. `GGML_CUDA_MMQ_PREC=q8` is not a good fix: prefill fell from 3310 to 1870 tok/s.
 
+### Q8 KV cache against F16
+
+Measured 2026-12-23 on the PRO 5000 with `-ctk q8_0 -ctv q8_0` settings. Q8 is slower and changes the output, so keep F16. It only saves memory: 47% of the KV cache, about 6 GB at 1M context.
+
+Speed, one run each. Verify is the median of 60 eight-row batches. Prefill covers the tokens since the previous depth. The text is one prompt repeated.
+
+| Context | Verify F16 | Verify Q8 | Change | Prefill F16, tok/s | Prefill Q8, tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 28k | 18.2 ms | 19.7 ms | +8% | 3521 | 3389 |
+| 120k | 23.4 ms | 30.2 ms | +29% | 1571 | 1548 |
+| 240k | 29.9 ms | 45.7 ms | +53% | 795 | 788 |
+
+Distance from F16, same replay method as above, but each prompt was read with its own KV type:
+
+| Prompt | Mean KL | Same top token | Sampling difference |
+| --- | ---: | ---: | ---: |
+| Feature, 31k | 0.0062 | 97.6% | 2.3% |
+| Review, 25k | 0.0223 | 94.5% | 4.5% |
+
+Both types use the same F16 attention kernel, and Q8 values are converted to F16 inside it. From 28k to 240k, F16 processes KV data at only about 240 GB/s, far below the 1237 GB/s read limit, so less data does not help. The Q8 loader also has no asynchronous copy. Not tested: quality above 31k tokens and the 24 GB cards.
+
 ## Priorities
 
 1. Keep one-stream verification at 24 rows or fewer with `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16`. The default minimum of 48 would drop shorter matches. Up to three streams with seven drafts also fit, if no prompt is read in the same batch and no long `ngram-mod` draft is used.
