@@ -196,18 +196,11 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
 
 Long-prompt set (baseline 2026-12-21): prefill 1196 tok/s, decode 82.2 tok/s, 37.5 ms per round (see the comparison above).
 
-Measured 2026-12-23 after the tensor-parallel AllReduce, overlap, META cache, and decode kernel fusion patches (feature prompt, 31,446 tokens, seed 42, 2048 output tokens, `xhigh`, temperature 1.0, without `ngram-mod`):
-
-| Setup (`CUDA_VISIBLE_DEVICES=1,2`) | Prefill, tok/s | Decode, tok/s | Tokens per round | Time per round | Wall | VRAM (4090 / 3090) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Even split, `-ub 512 -devd CUDA0` | 1762 | 126.2 | 3.60 | 28.5 ms | 34.1 s | 18.1 / 16.1 GiB |
-| `-ts 55,45 -ub 1024`, tensor-split draft (no `-devd`) | 1876 | 115.7 | 3.24 | 28.0 ms | 34.5 s | 18.5 / 17.7 GiB |
-
-With the patched engine, `4090 + 3090` tensor split cuts decode round time by ~9 ms (37.5 -> 28.0-28.5 ms) and matches the reversed layer split wall time on a 31k prompt at 2048 output tokens while decoding ~40% faster per round.
+After the tensor-parallel optimization patches (commit ce768f1f7, measured 2026-12-23 on the feature prompt, 31k tokens, `xhigh`, temperature 1.0, without `ngram-mod`): prefill 1762 tok/s and 28.5 ms per round with even split `-ub 512 -devd CUDA0` (18.1 / 16.1 GiB), or 1876 tok/s and 28.0 ms per round with `-ts 55,45 -ub 1024` and tensor-split draft (no `-devd`, 18.5 / 17.7 GiB). See [MUSE_TENSOR_PARALLEL_OPT.md](MUSE_TENSOR_PARALLEL_OPT.md).
 
 ## PRO 5000 + 4090: Q6, tensor split, 128k (port 8081)
 
-Uses 21.3 GiB on the PRO 5000 and 13.4 GiB on the 4090 with `-devd CUDA0` (21.1 / 15.9 GiB with tensor-split draft and `-ub 1024`, or 22.3 / 14.8 GiB at `-ts 58,42 -ub 1024`). At 21.5-21.8 ms per round, Q6 tensor split matches or beats NVFP4 on the PRO 5000 alone (21.6 ms per round, ~3960 tok/s prefill).
+Prefill 3059-3214 tok/s (4-prompt mean), decode 21.5-21.8 ms per round (144-172 tok/s on `feature`), matching or beating NVFP4 on the PRO 5000 alone (21.6 ms per round). Uses 21.3 GiB on the PRO 5000 and 13.4 GiB on the 4090 with `-devd CUDA0` (21.1 / 15.9 GiB with tensor-split draft and `-ub 1024`, or 22.3 / 14.8 GiB at `-ts 58,42 -ub 1024`).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
@@ -222,50 +215,16 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
 
 Optional tuned flags:
 - Higher prefill + faster decode round: use `-ub 1024` and omit `-devd CUDA0` (tensor-split DFlash).
-- Fastest decode round (`21.5 ms/rd`): also change `-ts 55,45` to `-ts 58,42` (trades ~150 tok/s prefill for ~0.2 ms/rd faster decode).
+- Fastest decode round (`21.5 ms/rd`): also change `-ts 55,45` to `-ts 58,42`.
 - Strict FP32 AllReduce wire (no BF16 rounding): set `GGML_CUDA_AR_BF16_THRESHOLD=0`.
 
-Measured 2026-12-23 on the feature prompt (31,446 tokens), seed 42, 2048 output tokens, `xhigh`, temperature 1.0, without `ngram-mod`. One run each. Compare time per round rather than decode tok/s because probabilistic runs draw different answers:
-
-| Setup | Prefill, tok/s | Decode, tok/s | Tokens per round | Time per round | Wall |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| PRO 5000 alone (baseline 890d21d66) | 2384 | 112.3 | 3.41 | 30.3 ms | - |
-| Tensor split 55,45 (baseline 890d21d66, NCCL FP32) | 2162 | 132.5 | 3.58 | 26.9 ms | 30.0 s |
-| Patched, exact flags (`-ts 55,45 -ub 512 -devd CUDA0`) | 3099 | 171.7 | 3.75 | 21.8 ms | 22.1 s |
-| Patched, `-ts 55,45 -ub 1024`, tensor-split draft | 3229 | 153.7 | 3.34 | 21.7 ms | 23.1 s |
-| Patched, `-ts 58,42 -ub 1024`, tensor-split draft | 3072 | 166.5 | 3.58 | 21.5 ms | 22.6 s |
-| Patched, exact flags, strict FP32 wire (`BF16_THRESHOLD=0`) | 2232 | 151.8 | 3.51 | 23.1 ms | 27.6 s |
-
-Four-prompt long-context set (seed 42, 2048 output tokens, `xhigh`, temperature 1.0, without `ngram-mod`):
-
-| Prompt (tokens) | Exact (`-ts 55,45 -ub 512 -devd CUDA0`) | Tuned (`-ts 55,45 -ub 1024`, no `-devd`) |
-| --- | --- | --- |
-| feature (31,446) | 3099 tok/s pp / 21.84 ms/rd (171.7 tok/s, 3.75 tok/rd) | 3229 tok/s pp / 21.69 ms/rd (153.7 tok/s, 3.34 tok/rd) |
-| review (25,370) | 3077 tok/s pp / 21.78 ms/rd (117.0 tok/s, 2.55 tok/rd) | 3204 tok/s pp / 21.62 ms/rd (121.5 tok/s, 2.63 tok/rd) |
-| bugs (27,754) | 3051 tok/s pp / 21.83 ms/rd (146.3 tok/s, 3.20 tok/rd) | 3215 tok/s pp / 21.68 ms/rd (146.9 tok/s, 3.19 tok/rd) |
-| tests (26,941) | 3008 tok/s pp / 21.84 ms/rd (156.7 tok/s, 3.42 tok/rd) | 3210 tok/s pp / 21.64 ms/rd (143.6 tok/s, 3.11 tok/rd) |
-| 4-prompt mean | 3059 tok/s pp / 21.82 ms/rd | 3214 tok/s pp / 21.66 ms/rd |
-
-### Quality and numerical verification (PRO 5000 + 4090)
-
-For 2 non-P2P Volta+ CUDA GPUs, `GGML_CUDA_ALLREDUCE` now defaults to `internal` (full-duplex host-staged kernel + chunked prefill `MUL_MAT + AllReduce` overlap), which casts FP32 AllReduce payloads >= 128 KiB (>= 5 tokens at `n_embd=6656`) to BF16 on the PCIe wire and sums back to FP32. Single-token decode stays exact FP32. Set `GGML_CUDA_AR_BF16_THRESHOLD=0` for strict FP32 on the wire, or `GGML_CUDA_ALLREDUCE=nccl` to use NCCL.
-
-WikiText-2 (`wiki.test.raw`) perplexity and KL-divergence against single-GPU PRO 5000 (`-sm none`) exact FP32 logits:
-
-| Path | Mode (`-sm tensor -ts 55,45`) | Mean PPL | Delta PPL | Mean KLD | Same top-1 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Prefill (`-c 512 -b 512 -ub 512`, 32 chunks, base 6.0905) | NCCL FP32 (baseline AR) | 6.0948 | +0.0043 | 0.000833 | 98.90% |
-| Prefill (`-c 512 -b 512 -ub 512`, 32 chunks, base 6.0905) | Internal FP32 wire | 6.0984 | +0.0079 | 0.000781 | 99.02% |
-| Prefill (`-c 512 -b 512 -ub 512`, 32 chunks, base 6.0905) | Internal BF16 wire (default) | 6.0935 | +0.0030 | 0.000799 | 99.00% |
-| Decode (`-c 512 -b 8 -ub 8`, 12 chunks, base 8.0671) | NCCL FP32 (baseline AR) | 8.0899 | +0.0228 | 0.000818 | 99.18% |
-| Decode (`-c 512 -b 8 -ub 8`, 12 chunks, base 8.0671) | Internal FP32 wire | 8.0960 | +0.0289 | 0.000572 | 98.99% |
-| Decode (`-c 512 -b 8 -ub 8`, 12 chunks, base 8.0671) | Internal BF16 wire (default) | 8.0950 | +0.0279 | 0.000698 | 99.05% |
-
-Both GPUs run at PCIe x8 (29 GB/s on PRO 5000, 13 GB/s on 4090) with no P2P. Remaining bottlenecks are hardware ceilings: RTX 4090 VRAM bandwidth on `mul_mat_q_few` (~90-95% peak) and PCIe Gen4 x8 bandwidth on `wo` prefill AllReduce and decode AR (~18.5 us/call).
+See [MUSE_TENSOR_PARALLEL_OPT.md](MUSE_TENSOR_PARALLEL_OPT.md) for the full single-stream and 4-prompt comparison tables, WikiText-2 PPL/KLD checks, environment knobs, and patch details.
 
 ## PRO 5000 + 4090: Q6, tensor split, 4 streams x 512k (port 8081)
 
-4 x 512k (`-c 2097152 -np 4`) uses ~26.7 GiB of F16 KV cache. Because `n_head_kv = 2`, tensor split always divides the KV cache 50/50 (~13.4 GiB per GPU) regardless of `-ts`, which limits the RTX 4090 weight share to 30-34%. Adding `--spec-draft-n-ubatch 64` prevents the DFlash draft context from reserving a full-ubatch META compute buffer on the 4090 via the shared `lm_head` (~356 MiB saved at `-ub 512`, ~764 MiB at `-ub 1024`), unlocking `-ts 66,34 -ub 512` (peak 36.4 / 23.6 GiB) or `-ts 70,30 -ub 1024` (peak 37.8 / 23.9 GiB). Use `-ts 68,32 -ub 512 --spec-draft-n-ubatch 64` (loaded 36.6 / 22.9 GiB) for extra 4090 VRAM headroom.
+Decode 144 tok/s (23.7 ms per round) with one stream, 254 tok/s steady total (48.2 ms per round) with four, 77.5 s cold wall for four >25k prompts + 8192 output tokens (73.5 s with `-ts 70,30 -ub 1024`). Uses 36.4 GiB on the PRO 5000 and 23.6 GiB on the 4090.
+
+Because `n_head_kv = 2`, tensor split divides the ~26.7 GiB F16 KV cache 50/50 (~13.4 GiB per GPU) regardless of `-ts`, which caps the 4090 weight share at 30-34%. `--spec-draft-n-ubatch 64` stops the DFlash draft context from reserving a full-ubatch META compute buffer on the 4090 via the shared `lm_head`. Use `-ts 68,32 -ub 512` (36.6 / 22.9 GiB loaded) for extra 4090 headroom, or `-ts 70,30 -ub 1024` (37.8 / 23.9 GiB peak) for faster cold prefill. Full 6-config comparison against single PRO 5000, NCCL, and layer split is in [MUSE_TENSOR_PARALLEL_OPT.md](MUSE_TENSOR_PARALLEL_OPT.md).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
@@ -278,21 +237,6 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
   -c 2097152 -np 4 --jinja \
   --host 127.0.0.1 --port 8081 $EXTRA
 ```
-
-For faster cold prefill and shorter end-to-end 4-stream wall time, change `-ts 66,34 -ub 512` to `-ts 70,30 -ub 1024` (keeps `--spec-draft-n-ubatch 64`).
-
-Measured 2026-12-23 at `-c 2097152 -np 4` (`xhigh`, temperature 1.0, seed 42, without `ngram-mod`, 0 graph reallocs across all runs). Cold 4-stream runs all four long prompts concurrently (`feature`, `review`, `bugs`, `tests`: 111.5k prompt tokens + 4 x 2048 output tokens). Pure 4-stream decode primes all four slots (`25k-31k` cached KV each, `prompt_n = 1`) and decodes 4 x 2048 tokens simultaneously; `4-act ms/rd` is the round time of the first-finishing stream (100% overlapped with all 4 slots active), and steady decode is the mean sum of server `tg_3s` while all 4 slots decode:
-
-| Setup (`-c 2097152 -np 4`) | 4-stream cold wall | 4-stream cold eff pp | 4-act decode, ms/rd | 4-act steady decode, tok/s | 1-stream feature (pp / ms/rd / tg) | Peak VRAM (PRO 5000 / 4090) |
-| --- | ---: | ---: | ---: | ---: | --- | ---: |
-| Patched TP `-ts 66,34 -ub 512 --spec-draft-n-ubatch 64` | 77.5 s | 2614 | 48.2 ms | 254.3 | 2612 / 23.7 ms / 143.9 | 36.4 / 23.6 GiB |
-| Patched TP `-ts 70,30 -ub 1024 --spec-draft-n-ubatch 64` | 73.5 s | 2723 | 48.9 ms | 237.0 | 2719 / 24.2 ms / 141.2 | 37.8 / 23.9 GiB |
-| Patched TP `-ts 70,30 -ub 512` | 76.0 s | 2712 | 49.0 ms | 239.5 | 2590 / 24.1 ms / 142.8 | 37.5 / 23.5 GiB |
-| NCCL AR TP `-ts 70,30 -ub 512` (`AR=nccl`, no overlap/scratch) | 82.1 s | 2402 | 51.6 ms | 237.6 | 2401 / 25.4 ms / 136.5 | 37.8 / 23.7 GiB |
-| Single PRO 5000 (`-sm none -ub 512`) | 87.1 s | 2189 | 54.6 ms | 222.9 | 2206 / 29.3 ms / 113.8 | 58.3 / 0.0 GiB |
-| Layer split (`-sm layer -ts 36,17 -ub 512`) | 93.7 s | 2276 | 62.0 ms | 200.7 | 2362 / 33.0 ms / 103.5 | 42.6 / 20.0 GiB |
-
-At 4 x 512k, patched tensor split beats both a single PRO 5000 (+23.6% faster 1-stream decode round, +13.4% faster 4-stream decode round, 15.7% shorter cold wall at `-ub 1024`) and layer split, while matching or exceeding the single-PRO-5000 NVFP4 4 x 512k decode speeds above (143 tok/s 1-stream, 229 tok/s 4-stream) at Q6_K_XL.
 
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
