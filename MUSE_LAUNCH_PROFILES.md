@@ -198,6 +198,43 @@ Long-prompt set: prefill 1196 tok/s, decode 82.2 tok/s (see the comparison above
 
 A hybrid AllReduce was tested and dropped: the internal pipeline for small exchanges (decode and verify), NCCL for large ones (prefill). It made plain llama-bench decode about 4% faster (48.7 against 47.0 tok/s at 24k depth) with the same prefill. On the review prompt, 512 output tokens, it gave prefill 1201 against 1204 and decode 71.1 against 75.6 tok/s, because a different answer got lower draft acceptance (2.46 against 2.81 tokens per round). With prefill this slow, tensor split does not pay off for long prompts anyway. Not yet measured: `-ub 2048`, which raised llama-bench prefill from about 1200 to 1550 tok/s.
 
+## PRO 5000 + 4090: Q6, tensor split, 128k (port 8081)
+
+Only for long Q6 answers. NVFP4 on the PRO 5000 alone is faster: 21.6 ms per round and about 3960 tok/s prefill on the same prompt. Uses 22.5 GB on the PRO 5000 and 11.9 GB on the 4090.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA0 \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
+  -ngl all -sm tensor -ts 55,45 -b 8192 -ub 512 -fa on -fit off \
+  -c 131072 -np 1 --jinja \
+  --host 127.0.0.1 --port 8081 $EXTRA
+```
+
+Measured 2026-12-23 with the feature prompt (31,446 tokens), seed 42, 2048 output tokens, `xhigh`, temperature 1.0, without `ngram-mod`. One run each. Each setup gave a different answer, so compare the time per round, not decode.
+
+| Setup | Prefill, tok/s | Decode, tok/s | Tokens per round | Time per round |
+| --- | ---: | ---: | ---: | ---: |
+| PRO 5000 alone | 2384 | 112.3 | 3.41 | 30.3 ms |
+| Tensor split, even | 2222 | 130.5 | 3.64 | 27.9 ms |
+| Tensor split 55,45 | 2142 | 132.4 | 3.57 | 27.0 ms |
+| Tensor split 62,38 | 2053 | 134.4 | 3.66 | 27.2 ms |
+| Tensor split, even, `-ub 2048` | 2110 | 130.5 | 3.67 | 28.1 ms |
+| Tensor split 55,45, internal AllReduce | 2110 | 140.3 | 3.64 | 26.0 ms |
+| Tensor split 55,45, internal AllReduce, no BF16 | 1502 | 128.2 | 3.49 | 27.2 ms |
+| Layer split 30,23 | 2748 | 102.3 | 3.46 | 33.8 ms |
+
+At equal draft acceptance, tensor split 55,45 decodes about 12% faster than the PRO 5000 alone. It is faster end to end only after about 1500 output tokens. `GGML_CUDA_ALLREDUCE=internal` rounds the exchanged values to BF16, so it is not used here.
+
+Both GPUs run at PCIe x8. Measured host copies: 29 GB/s on the PRO 5000 and 13 GB/s on the 4090. They have no P2P. The limits below are estimates, the exchanges were not profiled:
+
+- Decode: about 104 exchanges per round cost about 8 ms, but the data needs only about 2 ms on the link. A faster exchange could save 3 to 5 ms per round. This would only bring Q6 close to NVFP4 on the PRO 5000 alone.
+- Prefill: the exchanges of a 512-token chunk need about 110 ms of its 239 ms on the 4090 link. To gain, the engine must compute one chunk while it transfers another, or the 4090 needs x16.
+
+Compare the answer quality of Q6 and NVFP4 before more work on this.
+
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
 4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2` (20.8 GB and 19.9 GB).
