@@ -450,6 +450,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_meta_device_get_split_state_userdata * ud = (const llama_meta_device_get_split_state_userdata *) userdata;
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
+
+    // DFlash layer input device buffer and encoder input projection live only on rank 0 so both single-GPU and META drafts read them directly.
+    if (tensor_name == "layer_inp_dev" || tensor_name == "fc.weight" || tensor_name == "fc_norm.weight") {
+        return {GGML_BACKEND_SPLIT_AXIS_NONE, {1}, {1}, 1};
+    }
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
@@ -1062,8 +1067,17 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            int64_t blck_size_perf = std::lcm(blck_size, int64_t(128));
             GGML_ASSERT(segments.size() == 1);
+            // Align FFN splits to 512 (2*QK_K) when divisible so few-row MMQ does not fall back to MMVQ on odd QK_K shards.
+            const int64_t ne_ff = segments[0].first;
+            for (int64_t target : { int64_t(512), int64_t(256) }) {
+                const int64_t cand = std::lcm(blck_size, target);
+                if (ne_ff % cand == 0 && ne_ff >= cand * int64_t(ud->n_devices)) {
+                    blck_size_perf = cand;
+                    break;
+                }
+            }
             return {blck_size_perf};
         }
 
@@ -1100,14 +1114,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const int64_t  ne_s = segments[is].first;
             const uint32_t nr_s = segments[is].second;
             const int64_t  g_s  = granularity[is];
+            const int64_t  n_u  = ne_s / g_s;
             int64_t low = 0;
             size_t j = 0;
             for (; j < ud->n_devices - 1; j++) {
-                int64_t high = tensor_split_scan.back() == 0.0f ?
-                    ne_s * (j+1)/ud->n_devices : ne_s * tensor_split_scan[j]/tensor_split_scan.back();
-                if (high % g_s != 0) {
-                    high -= high % g_s;
-                }
+                // Round to nearest granularity unit so uneven splits do not drop a device to zero (e.g. 2 KV heads at 55,45).
+                const int64_t high_u = tensor_split_scan.back() == 0.0f
+                    ? (n_u * int64_t(j + 1) + int64_t(ud->n_devices) / 2) / int64_t(ud->n_devices)
+                    : (int64_t) std::llround(double(n_u) * double(tensor_split_scan[j]) / double(tensor_split_scan.back()));
+                const int64_t high = std::clamp(high_u * g_s, low, ne_s);
                 split_state.ne[is*ud->n_devices + (j + tc.rotation) % ud->n_devices] = high - low;
                 low = high;
             }

@@ -1816,12 +1816,31 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
 
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     if (!env) {
-        // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
+        // For 2 non-P2P Volta+ CUDA GPUs, the full-duplex internal pipeline beats NCCL host staging.
+        bool prefer_internal = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (n_backends == 2 &&
+            ggml_cuda_info().devices[ret->dev_ids[0]].cc >= GGML_CUDA_CC_VOLTA &&
+            ggml_cuda_info().devices[ret->dev_ids[1]].cc >= GGML_CUDA_CC_VOLTA) {
+            int p2p01 = 0;
+            int p2p10 = 0;
+            if (cudaDeviceCanAccessPeer(&p2p01, ret->dev_ids[0], ret->dev_ids[1]) == cudaSuccess &&
+                cudaDeviceCanAccessPeer(&p2p10, ret->dev_ids[1], ret->dev_ids[0]) == cudaSuccess &&
+                (!p2p01 || !p2p10)) {
+                prefer_internal = true;
+            }
+        }
+#endif
+        if (prefer_internal) {
+            ggml_backend_cuda_comm_init_internal(ret);
+        } else {
+            // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
 #if defined(__linux__)
-        ggml_backend_cuda_comm_init_nccl(ret);
+            ggml_backend_cuda_comm_init_nccl(ret);
 #else
-        ggml_backend_cuda_comm_init_internal(ret);
+            ggml_backend_cuda_comm_init_internal(ret);
 #endif // defined(__linux__)
+        }
     } else {
         std::string env_str(env);
         if (env_str == "nccl") {
@@ -1931,6 +1950,17 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
     return comm_ctx->try_allreduce(comm_ctx, tensors);
+}
+
+static bool ggml_backend_cuda_comm_mul_mat_allreduce(void * comm_ctx_v, struct ggml_tensor ** nodes) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->ar_pipeline == nullptr) {
+        return false;
+    }
+    return ggml_cuda_ar_mul_mat_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), nodes);
 }
 
 // host buffer type
@@ -2567,7 +2597,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
         // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
-        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch_any(cgraph->nodes[i])) {
             prop.extra_data = scratch->data;
         }
 
@@ -3053,7 +3083,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!ggml_cuda_graph_opt_enabled()) {
-            ggml_cuda_convert_add_scratch(cgraph, params);
+            ggml_cuda_convert_add_scratch(cuda_ctx, cgraph, params);
         }
     }
 
@@ -4331,6 +4361,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_mul_mat_allreduce") == 0) {
+        return (void *)ggml_backend_cuda_comm_mul_mat_allreduce;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {

@@ -1,7 +1,11 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
+#include "fusion.cuh"
+#include "quantize.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -341,6 +345,151 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+struct alignas(4) unary_i8x4 { int8_t x, y, z, w; };
+static_assert(sizeof(unary_i8x4) == 4);
+
+template <typename T>
+static __device__ __forceinline__ float4 unary_gated_load4(const T * p, const int64_t off) {
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        __align__(8) nv_bfloat162 v[2];
+        ggml_cuda_memcpy_1<sizeof(v)>(v, p + off);
+        const float2 lo = ggml_cuda_cast<float2>(v[0]);
+        const float2 hi = ggml_cuda_cast<float2>(v[1]);
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+    } else {
+        return *(const float4 *) (p + off);
+    }
+}
+
+template <typename T>
+static __device__ __forceinline__ void unary_gated_store4(T * dst, const int64_t off, const float4 r) {
+    if constexpr (std::is_same_v<T, nv_bfloat16>) {
+        const __align__(8) nv_bfloat16 v[4] = {
+            ggml_cuda_cast<nv_bfloat16>(r.x), ggml_cuda_cast<nv_bfloat16>(r.y),
+            ggml_cuda_cast<nv_bfloat16>(r.z), ggml_cuda_cast<nv_bfloat16>(r.w) };
+        ggml_cuda_memcpy_1<sizeof(v)>(dst + off, v);
+    } else {
+        *(float4 *) (dst + off) = r;
+    }
+}
+
+// Vectorized gated op with direct mmq_few q8_1 output (ncg = 1, ne2 = ne3 = 1).
+template <float (*op)(float), typename T, int ds_layout>
+static __global__ void unary_gated_mmq_few_kernel(
+        const T * __restrict__ x,
+        const T * __restrict__ g,
+        T * __restrict__       dst,
+        int4 * __restrict__    vy,
+        const int64_t          nc,
+        const int              nrows,
+        const int64_t          o0,
+        const int64_t          o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = (int64_t(blockDim.x) * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= nc) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int col = blockIdx.x;
+    float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < nrows) {
+        const float4 xv = unary_gated_load4(x, int64_t(col) * o0 + i0);
+        const float4 gv = unary_gated_load4(g, int64_t(col) * o1 + i0);
+        r = make_float4(op(xv.x) * gv.x, op(xv.y) * gv.y, op(xv.z) * gv.z, op(xv.w) * gv.w);
+        unary_gated_store4(dst, int64_t(col) * nc + i0, r);
+        if constexpr (!std::is_same_v<T, float>) {
+            r = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y)),
+                            ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w)));
+        }
+    }
+
+    if constexpr (WARP_SIZE == 32) {
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = warp_reduce_max<8>(amax);
+
+        const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+        unary_i8x4 q;
+        q.x = roundf(r.x * d_inv);
+        q.y = roundf(r.y * d_inv);
+        q.z = roundf(r.z * d_inv);
+        q.w = roundf(r.w * d_inv);
+        const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+
+        [[maybe_unused]] float sum = 0.0f;
+        if constexpr (ds_layout == 2) {
+            sum = d * warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
+        }
+
+        const int unit = (int) (i0 / QK_K);
+        const int iu   = (int) (i0 % QK_K);
+        const int s    = iu / QK8_1;
+        const int k    = iu % QK8_1;
+        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
+        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*col + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+        if (k == 0) {
+            int4 * ds = yg + 4*WARP_SIZE + 4*(col/2) + s/2;
+            if constexpr (ds_layout == 1) {
+                ((float *) ds)[2*(s % 2) + col % 2] = d;
+            } else {
+                ((half2 *) ds)[2*(s % 2) + col % 2] = make_half2(d, sum);
+            }
+        }
+    }
+}
+
+template <float (*op)(float), typename T>
+static bool unary_gated_try_mmq_few_cuda(
+        ggml_backend_cuda_context & ctx,
+        ggml_tensor *               dst_tensor,
+        const T *                   x,
+        const T *                   g,
+        T *                         dst,
+        const int64_t               nc,
+        const int64_t               o0,
+        const int64_t               o1,
+        cudaStream_t                stream) {
+    ggml_tensor * scratch = ggml_cuda_convert_scratch_any(dst_tensor);
+    if (scratch == nullptr || ctx.curr_stream_no != 0 ||
+            dst_tensor->ne[2] != 1 || dst_tensor->ne[3] != 1 || !ggml_is_contiguous(dst_tensor)) {
+        return false;
+    }
+
+    int  few_ds_layout = 0;
+    int  few_min_ncols = 0;
+    bool allow_mmvq    = false;
+    ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+
+    const int64_t nrows = dst_tensor->ne[1];
+    if ((few_ds_layout != 1 && few_ds_layout != 2) ||
+            nrows < few_min_ncols || nrows > MMQ_FEW_NCOLS || nc % QK_K != 0 ||
+            o0 % 4 != 0 || o1 % 4 != 0 ||
+            ((uintptr_t) x % (4 * sizeof(T))) != 0 ||
+            ((uintptr_t) g % (4 * sizeof(T))) != 0 ||
+            ((uintptr_t) dst % (4 * sizeof(T))) != 0) {
+        return false;
+    }
+
+    const size_t nbytes = (size_t) (nc / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4);
+    if (nbytes > ggml_nbytes(scratch)) {
+        return false;
+    }
+
+    const int64_t block_num_y = (nc + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+    const dim3 num_blocks(MMQ_FEW_NCOLS, (unsigned) block_num_y, 1);
+    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
+    if (few_ds_layout == 1) {
+        ggml_cuda_kernel_launch(unary_gated_mmq_few_kernel<op, T, 1>, launch_params,
+            x, g, dst, (int4 *) scratch->data, nc, (int) nrows, o0, o1);
+    } else {
+        ggml_cuda_kernel_launch(unary_gated_mmq_few_kernel<op, T, 2>, launch_params,
+            x, g, dst, (int4 *) scratch->data, nc, (int) nrows, o0, o1);
+    }
+    ctx.convert_scratch_set(scratch, nrows, (ggml_type) (GGML_TYPE_COUNT + few_ds_layout));
+    return true;
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
@@ -397,7 +546,10 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (nv_bfloat16 *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(nv_bfloat16), src1_o / sizeof(nv_bfloat16), stream);
+        if (!unary_gated_try_mmq_few_cuda<op>(ctx, dst, src0_p, src1_p, (nv_bfloat16 *) dst_d, nc,
+                src0_o / sizeof(nv_bfloat16), src1_o / sizeof(nv_bfloat16), stream)) {
+            unary_gated_cuda<op>(src0_p, src1_p, (nv_bfloat16 *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(nv_bfloat16), src1_o / sizeof(nv_bfloat16), stream);
+        }
     } else {
         float * src0_p = (float *) src0_d;
         float * src1_p = (float *) src1_d;
@@ -407,7 +559,10 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        if (!unary_gated_try_mmq_few_cuda<op>(ctx, dst, src0_p, src1_p, (float *) dst_d, nc,
+                src0_o / sizeof(float), src1_o / sizeof(float), stream)) {
+            unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        }
     }
 }
 
@@ -756,13 +911,19 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (half *) mul_node->data, k, nc,
                              unary_stride / sizeof(half), other_stride / sizeof(half), stream);
     } else if (unary_src->type == GGML_TYPE_BF16) {
-        unary_gated_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
-                             (nv_bfloat16 *) mul_node->data, k, nc,
-                             unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
+        if (!unary_gated_try_mmq_few_cuda<op>(ctx, mul_node, (const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
+                (nv_bfloat16 *) mul_node->data, nc, unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream)) {
+            unary_gated_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
+                                 (nv_bfloat16 *) mul_node->data, k, nc,
+                                 unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
+        }
     } else {
-        unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
-                             (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+        if (!unary_gated_try_mmq_few_cuda<op>(ctx, mul_node, (const float *) unary_src->data, (const float *) other_src->data,
+                (float *) mul_node->data, nc, unary_stride / sizeof(float), other_stride / sizeof(float), stream)) {
+            unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
+                                 (float *) mul_node->data, k, nc,
+                                 unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+        }
     }
 }
 

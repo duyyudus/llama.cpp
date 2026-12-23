@@ -27,3 +27,10 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Execute a large 2-GPU F32 MUL_MAT overlapped with copy-engine AllReduce by splitting along ne[1].
+// Returns false if ineligible so the caller can run MUL_MAT and AllReduce separately.
+bool ggml_cuda_ar_mul_mat_allreduce(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t        * backends,
+    ggml_tensor           ** nodes);
+

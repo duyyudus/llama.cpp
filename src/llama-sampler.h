@@ -36,6 +36,7 @@ struct llama_sampler_chain {
 };
 
 int32_t  llama_sampler_backend_top_k(const llama_sampler * sampler);
+int32_t  llama_sampler_top_k_only(const llama_sampler * sampler);
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 

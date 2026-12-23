@@ -683,10 +683,40 @@ static ggml_tensor * gather_split_logits(const llm_graph_context & g, const llam
     return logits;
 }
 
+static bool can_split_dflash2_topk(const llama_model & model, const ggml_tensor * output) {
+    if (!model.dflash_selector_hidden || model.d2t || output == nullptr || output->buffer == nullptr) {
+        return false;
+    }
+    const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+    const int64_t top_k   = model.hparams.dflash_selector_top_k;
+    if (output->ne[1] != n_vocab || top_k <= 0) {
+        return false;
+    }
+    ggml_backend_dev_t dev_head = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer));
+    if (dev_head == nullptr || ggml_backend_dev_type(dev_head) != GGML_BACKEND_DEVICE_TYPE_META) {
+        return false;
+    }
+    const size_t n_devs = ggml_backend_meta_dev_n_simple_devs(dev_head);
+    if (n_devs < 2 || (int64_t) n_devs * top_k > n_vocab) {
+        return false;
+    }
+    int64_t sum_ne1 = 0;
+    for (size_t j = 0; j < n_devs; ++j) {
+        const ggml_tensor * shard = ggml_backend_meta_get_simple_tensor(const_cast<ggml_tensor *>(output), j);
+        if (shard == nullptr || shard->ne[1] < top_k) {
+            return false;
+        }
+        sum_ne1 += shard->ne[1];
+    }
+    return sum_ne1 == n_vocab;
+}
+
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
-    cur = gather_split_logits(*this, model, output, cur);
+    if (!can_split_dflash2_topk(model, output)) {
+        cur = gather_split_logits(*this, model, output, cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

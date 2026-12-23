@@ -463,6 +463,11 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    GGML_API size_t               ggml_backend_meta_dev_n_simple_devs(ggml_backend_dev_t dev);
+    GGML_API ggml_backend_dev_t   ggml_backend_meta_dev_get_simple_dev(ggml_backend_dev_t dev, size_t index);
+    GGML_API ggml_backend_t       ggml_backend_meta_get_simple_backend(ggml_backend_t backend, size_t index);
+    GGML_API struct ggml_tensor * ggml_backend_meta_get_simple_tensor(struct ggml_tensor * tensor, size_t index);
+
     //
     // Utils
     //

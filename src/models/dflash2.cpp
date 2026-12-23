@@ -76,6 +76,10 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+    // Ensure inputs are expanded before the conv nodes so all conv ops stay contiguous for backend fusion.
+    ggml_build_forward_expand(g.gf, hidden);
+    ggml_build_forward_expand(g.gf, dynamic);
+
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeff_all = ggml_view_4d(ctx0, coeffs, 1, n_groups, kernel_size, n_tokens,
@@ -111,6 +115,37 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     return result;
 }
 
+// Static F32 vector input for per-shard vocabulary offsets in distributed top-k merge.
+class llm_graph_input_f32_const : public llm_graph_input_i {
+public:
+    llm_graph_input_f32_const(ggml_tensor * t, std::vector<float> vals)
+        : tensor(t), values(std::move(vals)) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        ggml_backend_tensor_set(tensor, values.data(), 0, values.size() * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & /*params*/) override {
+        return true;
+    }
+
+    ggml_tensor *      tensor = nullptr;
+    std::vector<float> values;
+};
+
+static ggml_backend_t find_sched_backend_for_dev(ggml_backend_sched_t sched, ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t cand = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(cand) == dev) {
+            return cand;
+        }
+    }
+    return nullptr;
+}
+
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
 static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
@@ -134,10 +169,103 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * candidates = nullptr;
+    ggml_tensor * unary      = nullptr;
+
+    ggml_tensor * output = llama_model_dflash::get_lm_head(g, model);
+    ggml_backend_dev_t dev_head = (output && output->buffer)
+        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer))
+        : nullptr;
+    bool use_split_topk = !model.d2t && dev_head != nullptr &&
+        ggml_backend_dev_type(dev_head) == GGML_BACKEND_DEVICE_TYPE_META &&
+        output->ne[1] == (int64_t) model.vocab.n_tokens();
+    std::vector<float> shard_offsets;
+    size_t n_devs = 0;
+    if (use_split_topk) {
+        n_devs = ggml_backend_meta_dev_n_simple_devs(dev_head);
+        if (n_devs < 2 || (int64_t) n_devs * top_k > output->ne[1]) {
+            use_split_topk = false;
+        } else {
+            int64_t off = 0;
+            shard_offsets.reserve(n_devs * (size_t) top_k);
+            for (size_t j = 0; j < n_devs; ++j) {
+                const ggml_tensor * shard = ggml_backend_meta_get_simple_tensor(output, j);
+                if (shard == nullptr || shard->ne[1] < top_k) {
+                    use_split_topk = false;
+                    break;
+                }
+                for (int64_t k = 0; k < top_k; ++k) {
+                    shard_offsets.push_back((float) off);
+                }
+                off += shard->ne[1];
+            }
+            use_split_topk = use_split_topk && (off == output->ne[1]);
+        }
+    }
+
+    if (use_split_topk) {
+        // Run local top-k per shard on META, transfer only n_devs*top_k candidates to the draft backend, then merge.
+        const int64_t k_merged = (int64_t) n_devs * top_k;
+        ggml_backend_t backend_meta = find_sched_backend_for_dev(g.sched, dev_head);
+        ggml_backend_t backend_draft = find_sched_backend_for_dev(g.sched, model.dev_output());
+        const bool selector_on_meta = backend_draft != nullptr &&
+            ggml_backend_dev_type(ggml_backend_get_device(backend_draft)) == GGML_BACKEND_DEVICE_TYPE_META;
+        if (backend_draft == nullptr) {
+            backend_draft = g.backend_cpu;
+        }
+
+        ggml_tensor * local_ids      = ggml_top_k(ctx0, res->t_logits, k_merged);
+        ggml_tensor * logits_rows    = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+        ggml_tensor * local_vals_raw = ggml_get_rows(ctx0, logits_rows, local_ids);
+        ggml_tensor * local_vals     = ggml_reshape_2d(ctx0, local_vals_raw, k_merged, n_tokens);
+        ggml_tensor * local_ids_f32  = ggml_cast(ctx0, local_ids, GGML_TYPE_F32);
+        // Pack ids and vals along axis 1 so one META subgraph and one cross-backend copy transfer both.
+        ggml_tensor * local_packed   = ggml_concat(ctx0, local_ids_f32, local_vals, 1);
+        if (backend_meta != nullptr) {
+            ggml_backend_sched_set_tensor_backend(g.sched, local_ids,      backend_meta);
+            ggml_backend_sched_set_tensor_backend(g.sched, local_vals_raw, backend_meta);
+            ggml_backend_sched_set_tensor_backend(g.sched, local_vals,     backend_meta);
+            ggml_backend_sched_set_tensor_backend(g.sched, local_ids_f32,  backend_meta);
+            ggml_backend_sched_set_tensor_backend(g.sched, local_packed,   backend_meta);
+        }
+
+        ggml_tensor * packed_dev = nullptr;
+        if (selector_on_meta) {
+            // Re-materialize the 2 KB split top-k as MIRRORED on META via CPU so the selector stays on GPU.
+            ggml_tensor * packed_cpu = ggml_cont(ctx0, local_packed);
+            ggml_backend_sched_set_tensor_backend(g.sched, packed_cpu, g.backend_cpu);
+            packed_dev = ggml_cont(ctx0, packed_cpu);
+            ggml_backend_sched_set_tensor_backend(g.sched, packed_dev, backend_draft);
+        } else {
+            packed_dev = ggml_cont(ctx0, local_packed);
+            ggml_backend_sched_set_tensor_backend(g.sched, packed_dev, backend_draft);
+        }
+
+        ggml_tensor * local_ids_dev  = ggml_view_2d(ctx0, packed_dev, k_merged, n_tokens, packed_dev->nb[1], 0);
+        ggml_tensor * local_vals_dev = ggml_view_2d(ctx0, packed_dev, k_merged, n_tokens, packed_dev->nb[1], n_tokens * packed_dev->nb[1]);
+
+        ggml_tensor * t_offsets = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, k_merged);
+        ggml_set_input(t_offsets);
+        ggml_backend_sched_set_tensor_backend(g.sched, t_offsets, backend_draft);
+        res->add_input(std::make_unique<llm_graph_input_f32_const>(t_offsets, std::move(shard_offsets)));
+
+        ggml_tensor * global_ids_f32 = ggml_add(ctx0, local_ids_dev, t_offsets);
+        ggml_tensor * top_idx        = ggml_top_k(ctx0, local_vals_dev, top_k);
+
+        unary = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, local_vals_dev, 1, k_merged, n_tokens), top_idx),
+                top_k, n_tokens);
+        candidates = ggml_cast(ctx0,
+                ggml_reshape_2d(ctx0,
+                    ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, global_ids_f32, 1, k_merged, n_tokens), top_idx),
+                    top_k, n_tokens),
+                GGML_TYPE_I32);
+    } else {
+        candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+        unary       = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block

@@ -5,6 +5,8 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "fusion.cuh"
+#include "quantize.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -121,6 +123,304 @@ struct rms_norm_convert_dst {
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
 };
+
+struct alignas(4) rms_norm_i8x4 { int8_t x, y, z, w; };
+static_assert(sizeof(rms_norm_i8x4) == 4);
+
+// Store 4 quantized values of column g at float4 index i in the mmq_few q8_1 layout (ncg = 1, ne2 = ne3 = 1).
+template <int ds_layout>
+static __device__ __forceinline__ void rms_norm_store_mmq_few(const float4 v, int4 * __restrict__ vy, const int i, const int g) {
+    if constexpr (WARP_SIZE == 32) {
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = warp_reduce_max<8>(amax);
+
+        const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+        rms_norm_i8x4 q;
+        q.x = roundf(v.x * d_inv);
+        q.y = roundf(v.y * d_inv);
+        q.z = roundf(v.z * d_inv);
+        q.w = roundf(v.w * d_inv);
+        const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+
+        [[maybe_unused]] float sum = 0.0f;
+        if constexpr (ds_layout == 2) {
+            sum = d * warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
+        }
+
+        const int unit = i / (QK_K / 4);
+        const int iu   = (i % (QK_K / 4)) * 4;
+        const int s    = iu / QK8_1;
+        const int k    = iu % QK8_1;
+        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
+        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+        if (k == 0) {
+            int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
+            if constexpr (ds_layout == 1) {
+                ((float *) ds)[2*(s % 2) + g % 2] = d;
+            } else {
+                ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
+            }
+        }
+    }
+}
+
+template <int ds_layout>
+static __device__ __forceinline__ void rms_norm_zero_mmq_few(int4 * __restrict__ vy, const int i, const int g) {
+    if constexpr (WARP_SIZE == 32) {
+        const int unit = i / (QK_K / 4);
+        const int iu   = (i % (QK_K / 4)) * 4;
+        const int s    = iu / QK8_1;
+        const int k    = iu % QK8_1;
+        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
+        const int zero = 0;
+        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &zero);
+        if (k == 0) {
+            int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
+            if constexpr (ds_layout == 1) {
+                ((float *) ds)[2*(s % 2) + g % 2] = 0.0f;
+            } else {
+                ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(0.0f, 0.0f);
+            }
+        }
+    }
+}
+
+// RMS_NORM -> MUL with direct mmq_few q8_1 output (ncg = 1, ne2 = ne3 = 1).
+// Grid x is MMQ_FEW_NCOLS; blocks with row >= nrows zero-pad the mmq_few columns.
+template <typename T, int block_size, int vpt, int ds_layout>
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32(
+        const T *     x,
+        const float * mul,
+        T *           dst,
+        int4 *        vy,
+        const int     ncols,
+        const int     nrows,
+        const int64_t stride_row,
+        const float   eps) {
+    ggml_cuda_pdl_lc();
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols / 4;
+
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+
+    if (row >= nrows) {
+#pragma unroll
+        for (int k = 0; k < vpt; ++k) {
+            const int i = tid + k * block_size;
+            if (i < ncols4) {
+                rms_norm_zero_mmq_few<ds_layout>(vy, i, row);
+            }
+        }
+        return;
+    }
+
+    const T *      xc   = x + int64_t(row) * stride_row;
+    T *            dstc = dst + int64_t(row) * ncols;
+    const float4 * mul4 = (const float4 *) mul;
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            xs[k] = rms_norm_load4(xc, i);
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 m = mul4[i];
+            float4 r = make_float4(scale*xs[k].x*m.x, scale*xs[k].y*m.y, scale*xs[k].z*m.z, scale*xs[k].w*m.w);
+            rms_norm_store4(dstc, i, r);
+            if constexpr (!std::is_same_v<T, float>) {
+                r = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y)),
+                                ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w)));
+            }
+            rms_norm_store_mmq_few<ds_layout>(r, vy, i, row);
+        }
+    }
+}
+
+// Fused post-norm + residual add + pre-norm:
+//   add_dst  = RMS_NORM(x, eps1) * w1 + res
+//   mul2_dst = RMS_NORM(add_dst, eps2) * w2
+// convert_mode: 0 = none, 1 = mmq_few D4, 2 = mmq_few DS4, 3 = MMVQ block_q8_1.
+template <typename T, typename T_add, int block_size, int vpt, int convert_mode>
+static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f32(
+        const T *     x,
+        const float * w1,
+        const T_add * res,
+        const float * w2,
+        T *           add_dst,
+        T *           mul2_dst,
+        const int     ncols,
+        const int     nrows,
+        const int     nchannels,
+        const int     nsamples,
+        const int64_t x_s1,
+        const int64_t x_s2,
+        const int64_t x_s3,
+        const int64_t res_s1,
+        const int64_t res_s2,
+        const int64_t res_s3,
+        const float   eps1,
+        const float   eps2,
+        void *        convert_ptr,
+        const int64_t q8_stride_row) {
+    ggml_cuda_pdl_lc();
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols / 4;
+
+    extern __shared__ float s_sum[];
+    ggml_cuda_pdl_sync();
+
+    if constexpr (convert_mode == 1 || convert_mode == 2) {
+        if (row >= nrows) {
+            int4 * vy = (int4 *) convert_ptr;
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    rms_norm_zero_mmq_few<convert_mode>(vy, i, row);
+                }
+            }
+            return;
+        }
+    }
+
+    const float4 * w1_4 = (const float4 *) w1;
+    const float4 * w2_4 = (const float4 *) w2;
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const int64_t row_linear = (int64_t(sample) * nchannels + channel) * nrows + row;
+            const T *     xc    = x   + sample*x_s3   + channel*x_s2   + row*x_s1;
+            const T_add * resc  = res + sample*res_s3 + channel*res_s2 + row*res_s1;
+            T *           addc  = add_dst  + row_linear * ncols;
+            T *           mul2c = mul2_dst + row_linear * ncols;
+
+            float4 xs[vpt];
+            float  sum1 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    xs[k] = rms_norm_load4(xc, i);
+                    sum1 += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+                }
+            }
+            sum1 = block_reduce<block_reduce_method::SUM, block_size>(sum1, s_sum);
+            const float scale1 = rsqrtf(sum1 / ncols + eps1);
+
+            float sum2 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    const float4 m1 = w1_4[i];
+                    const float4 a  = rms_norm_load4(resc, i);
+                    float4 cur = make_float4(
+                        scale1*xs[k].x*m1.x + a.x,
+                        scale1*xs[k].y*m1.y + a.y,
+                        scale1*xs[k].z*m1.z + a.z,
+                        scale1*xs[k].w*m1.w + a.w);
+                    rms_norm_store4(addc, i, cur);
+                    if constexpr (!std::is_same_v<T, float>) {
+                        cur = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(cur.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(cur.y)),
+                                          ggml_cuda_cast<float>(ggml_cuda_cast<T>(cur.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(cur.w)));
+                    }
+                    xs[k] = cur;
+                    sum2 += cur.x*cur.x + cur.y*cur.y + cur.z*cur.z + cur.w*cur.w;
+                }
+            }
+            if constexpr (block_size > WARP_SIZE) {
+                __syncthreads();
+            }
+            sum2 = block_reduce<block_reduce_method::SUM, block_size>(sum2, s_sum);
+            const float scale2 = rsqrtf(sum2 / ncols + eps2);
+
+#pragma unroll
+            for (int k = 0; k < vpt; ++k) {
+                const int i = tid + k * block_size;
+                if (i < ncols4) {
+                    const float4 m2 = w2_4[i];
+                    float4 out = make_float4(
+                        scale2*xs[k].x*m2.x,
+                        scale2*xs[k].y*m2.y,
+                        scale2*xs[k].z*m2.z,
+                        scale2*xs[k].w*m2.w);
+                    rms_norm_store4(mul2c, i, out);
+                    if constexpr (convert_mode == 1 || convert_mode == 2) {
+                        if constexpr (!std::is_same_v<T, float>) {
+                            out = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.y)),
+                                              ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.w)));
+                        }
+                        rms_norm_store_mmq_few<convert_mode>(out, (int4 *) convert_ptr, i, row);
+                    } else if constexpr (convert_mode == 3) {
+                        xs[k] = out;
+                    }
+                }
+            }
+
+            if constexpr (convert_mode == 3) {
+                block_q8_1 * q8c = (block_q8_1 *) convert_ptr + row_linear * q8_stride_row;
+#pragma unroll
+                for (int k = 0; k < vpt; ++k) {
+                    const int  i     = tid + k * block_size;
+                    const bool valid = i < ncols4;
+
+                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (valid) {
+                        v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
+                                        ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
+                    }
+
+                    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                    amax = warp_reduce_max<8>(amax);
+
+                    const float  d  = amax / 127.0f;
+                    const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+                    const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+                    const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+                    const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+                    const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+                    if (valid) {
+                        block_q8_1 * b = q8c + i/8;
+                        char4 qv;
+                        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                        ((char4 *) b->qs)[i % 8] = qv;
+                        if (i % 8 == 0) {
+                            b->ds = make_half2(d, d * sum);
+                        }
+                    }
+                }
+                for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
+                    block_q8_1 * b = q8c + ib;
+#pragma unroll
+                    for (int j = 0; j < QK8_1/4; ++j) {
+                        ((int *) b->qs)[j] = 0;
+                    }
+                    b->ds = make_half2(0.0f, 0.0f);
+                }
+            }
+
+            if constexpr (block_size > WARP_SIZE && convert_mode != 1 && convert_mode != 2) {
+                __syncthreads();
+            }
+        }
+    }
+}
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
 // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
@@ -602,6 +902,8 @@ static bool rms_norm_f32_dispatch(
             RMS_NORM_LAUNCH(512,  1, true);
         } else if (n4 <= 1024) {
             RMS_NORM_LAUNCH(1024, 1, true);
+        } else if (n4 <= 2048) {
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else {
             RMS_NORM_LAUNCH(1024, 4, true);
         }
@@ -622,6 +924,8 @@ static bool rms_norm_f32_dispatch(
             } else {
                 RMS_NORM_LAUNCH(1024, 1, true);
             }
+        } else if (n4 <= 2048) {
+            RMS_NORM_LAUNCH(1024, 2, true);
         } else if (n4 <= 4096) {
             RMS_NORM_LAUNCH(1024, 4, true);
         } else {
@@ -982,33 +1286,78 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
 
-    // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize
+    // [TAG_CONVERT_SCRATCH] also write converted rows for the matmuls linked by graph_optimize
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
-    if (scratch != nullptr && ctx.curr_stream_no == 0) {
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+            ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+        int  few_ds_layout = 0;
+        int  few_min_ncols = 0;
+        bool allow_mmvq    = true;
+        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+
         const int64_t nrows = ne01*ne02*ne03;
+        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
 
-        rms_norm_convert_dst<block_q8_1> convert;
-        convert.data           = (block_q8_1 *) scratch->data;
-        convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
-        convert.stride_channel = convert.stride_row*ne01;
-        convert.stride_sample  = convert.stride_channel*ne02;
+        if ((few_ds_layout == 1 || few_ds_layout == 2) &&
+                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= MMQ_FEW_NCOLS &&
+                ne00 % QK_K == 0 && ne00 <= 4*4096 && mmq_few_bytes <= ggml_nbytes(scratch) &&
+                mul_ncols == ne00 && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+                ggml_cuda_is_aligned(rms_norm_src, 4*ts0) && ggml_cuda_is_aligned(mul_src, 16) &&
+                ((uintptr_t) mul_tensor->data % (4*ts0)) == 0) {
+            const int n4 = (int) (ne00 / 4);
+            const dim3 blocks_num(MMQ_FEW_NCOLS, 1, 1);
+            auto launch_mmq_few = [&](auto * dst_d) {
+                using T = std::remove_pointer_t<decltype(dst_d)>;
+                const T * x_d = (const T *) rms_norm_src->data;
+                const float * m_d = (const float *) mul_src->data;
+                int4 * vy = (int4 *) scratch->data;
+                auto run = [&](auto ds_tag) {
+                    constexpr int ds_l = decltype(ds_tag)::value;
+#define LAUNCH_RN_FEW(BS, VPT) do { \
+    const ggml_cuda_kernel_launch_params lp{ blocks_num, dim3(BS, 1, 1), (BS) > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+    ggml_cuda_kernel_launch(rms_norm_mul_mmq_few_f32<T, BS, VPT, ds_l>, lp, x_d, m_d, dst_d, vy, (int) ne00, (int) ne01, s01, eps); \
+} while (0)
+                    if (n4 <= 256)       { LAUNCH_RN_FEW(256, 1); }
+                    else if (n4 <= 512)  { LAUNCH_RN_FEW(512, 1); }
+                    else if (n4 <= 1024) { LAUNCH_RN_FEW(1024, 1); }
+                    else if (n4 <= 2048) { LAUNCH_RN_FEW(1024, 2); }
+                    else                 { LAUNCH_RN_FEW(1024, 4); }
+#undef LAUNCH_RN_FEW
+                };
+                if (few_ds_layout == 1) {
+                    run(std::integral_constant<int, 1>{});
+                } else {
+                    run(std::integral_constant<int, 2>{});
+                }
+            };
+            rms_norm_launch_typed(mul_tensor, launch_mmq_few);
+            ctx.convert_scratch_set(scratch, ne01, (ggml_type) (GGML_TYPE_COUNT + few_ds_layout));
+            return;
+        }
 
-        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
-                ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
-            bool written = false;
-            rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
-                written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
-                                      ne00, ne01, ne02, ne03,
-                                      /*s00*/ s01, s02, s03,
-                                      /*mul_s00*/ mul_s01, mul_s02, mul_s03,
-                                      mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
-                                      /*add_s00*/ 0, 0, 0,
-                                      0, 0, 0, 0,
-                                      eps, stream, convert);
-            });
-            if (written) {
-                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
-                return;
+        if (allow_mmvq) {
+            rms_norm_convert_dst<block_q8_1> convert;
+            convert.data           = (block_q8_1 *) scratch->data;
+            convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
+            convert.stride_channel = convert.stride_row*ne01;
+            convert.stride_sample  = convert.stride_channel*ne02;
+
+            if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+                bool written = false;
+                rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+                    written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
+                                          ne00, ne01, ne02, ne03,
+                                          /*s00*/ s01, s02, s03,
+                                          /*mul_s00*/ mul_s01, mul_s02, mul_s03,
+                                          mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
+                                          /*add_s00*/ 0, 0, 0,
+                                          0, 0, 0, 0,
+                                          eps, stream, convert);
+                });
+                if (written) {
+                    ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+                    return;
+                }
             }
         }
     }
@@ -1107,6 +1456,112 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                               add_ncols, add_nrows, add_nchannels, add_nsamples,
                               eps, stream);
     });
+}
+
+void ggml_cuda_op_rms_norm_add_rms_norm_fused(ggml_backend_cuda_context & ctx,
+                                              ggml_tensor *               rms1,
+                                              ggml_tensor *               mul1,
+                                              ggml_tensor *               add,
+                                              ggml_tensor *               rms2,
+                                              ggml_tensor *               mul2) {
+    const ggml_tensor * x   = rms1->src[0];
+    const ggml_tensor * w1  = mul1->src[0] == rms1 ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * res = add->src[0]  == mul1 ? add->src[1]  : add->src[0];
+    const ggml_tensor * w2  = mul2->src[0] == rms2 ? mul2->src[1] : mul2->src[0];
+
+    float eps1 = 0.0f;
+    float eps2 = 0.0f;
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+    memcpy(&eps2, rms2->op_params, sizeof(float));
+
+    const int64_t ne00 = x->ne[0];
+    const int64_t ne01 = x->ne[1];
+    const int64_t ne02 = x->ne[2];
+    const int64_t ne03 = x->ne[3];
+    const size_t  ts0  = ggml_type_size(x->type);
+    const size_t  tsr  = ggml_type_size(res->type);
+
+    const int64_t x_s1   = x->nb[1]   / ts0;
+    const int64_t x_s2   = x->nb[2]   / ts0;
+    const int64_t x_s3   = x->nb[3]   / ts0;
+    const int64_t res_s1 = res->nb[1] / tsr;
+    const int64_t res_s2 = res->nb[2] / tsr;
+    const int64_t res_s3 = res->nb[3] / tsr;
+
+    int     convert_mode  = 0;
+    void *  convert_ptr   = nullptr;
+    int64_t q8_stride_row = 0;
+
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul2);
+    if (scratch != nullptr && ctx.curr_stream_no == 0) {
+        int  few_ds_layout = 0;
+        int  few_min_ncols = 0;
+        bool allow_mmvq    = true;
+        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+
+        const int64_t nrows = ne01 * ne02 * ne03;
+        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
+
+        if ((few_ds_layout == 1 || few_ds_layout == 2) &&
+                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= MMQ_FEW_NCOLS &&
+                ne00 % QK_K == 0 && mmq_few_bytes <= ggml_nbytes(scratch)) {
+            convert_mode = few_ds_layout;
+            convert_ptr  = scratch->data;
+            ctx.convert_scratch_set(scratch, ne01, (ggml_type) (GGML_TYPE_COUNT + few_ds_layout));
+        } else if (allow_mmvq && ne00 % QK8_1 == 0) {
+            q8_stride_row = GGML_PAD(ne00, MATRIX_ROW_PADDING) / QK8_1;
+            if (nrows * q8_stride_row * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+                convert_mode = 3;
+                convert_ptr  = scratch->data;
+                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+            }
+        }
+    }
+
+    const dim3 blocks_num(
+        (convert_mode == 1 || convert_mode == 2) ? (unsigned) MMQ_FEW_NCOLS : (unsigned) ne01,
+        (convert_mode == 1 || convert_mode == 2) ? 1u : (unsigned) MIN(ne02, UINT16_MAX),
+        (convert_mode == 1 || convert_mode == 2) ? 1u : (unsigned) MIN(ne03, UINT16_MAX));
+    const int n4 = (int) (ne00 / 4);
+    cudaStream_t stream = ctx.stream();
+
+    auto launch_typed = [&](auto * mul2_d) {
+        using T = std::remove_pointer_t<decltype(mul2_d)>;
+        auto launch_res = [&](auto * res_d) {
+            using T_add = std::remove_const_t<std::remove_pointer_t<decltype(res_d)>>;
+            auto launch_mode = [&](auto mode_tag) {
+                constexpr int cm = decltype(mode_tag)::value;
+#define LAUNCH_DUAL(BS, VPT) do { \
+    const ggml_cuda_kernel_launch_params lp{ blocks_num, dim3(BS, 1, 1), (BS) > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+    ggml_cuda_kernel_launch(rms_norm_add_rms_norm_f32<T, T_add, BS, VPT, cm>, lp, \
+        (const T *) x->data, (const float *) w1->data, res_d, (const float *) w2->data, \
+        (T *) add->data, mul2_d, (int) ne00, (int) ne01, (int) ne02, (int) ne03, \
+        x_s1, x_s2, x_s3, res_s1, res_s2, res_s3, eps1, eps2, convert_ptr, q8_stride_row); \
+} while (0)
+                if (n4 <= 32)        { LAUNCH_DUAL(32,   1); }
+                else if (n4 <= 128)  { LAUNCH_DUAL(128,  1); }
+                else if (n4 <= 256)  { LAUNCH_DUAL(256,  1); }
+                else if (n4 <= 512)  { LAUNCH_DUAL(512,  1); }
+                else if (n4 <= 1024) { LAUNCH_DUAL(1024, 1); }
+                else if (n4 <= 2048) { LAUNCH_DUAL(1024, 2); }
+                else                 { LAUNCH_DUAL(1024, 4); }
+#undef LAUNCH_DUAL
+            };
+            switch (convert_mode) {
+                case 1:  launch_mode(std::integral_constant<int, 1>{}); break;
+                case 2:  launch_mode(std::integral_constant<int, 2>{}); break;
+                case 3:  launch_mode(std::integral_constant<int, 3>{}); break;
+                default: launch_mode(std::integral_constant<int, 0>{}); break;
+            }
+        };
+        if (res->type == GGML_TYPE_F32) {
+            launch_res((const float *) res->data);
+        } else {
+            GGML_ASSERT(res->type == GGML_TYPE_BF16);
+            launch_res((const nv_bfloat16 *) res->data);
+        }
+    };
+    rms_norm_launch_typed(mul2, launch_typed);
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

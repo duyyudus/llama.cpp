@@ -2347,7 +2347,8 @@ private:
                 const auto & p = task.params.sampling;
                 slot.smpl_top_k.reset();
                 if (spec && task.type == SERVER_TASK_TYPE_COMPLETION && params_base.n_parallel == 1 &&
-                        params_base.split_mode == LLAMA_SPLIT_MODE_LAYER && llama_model_n_devices(model_tgt) > 1 &&
+                        ((params_base.split_mode == LLAMA_SPLIT_MODE_LAYER && llama_model_n_devices(model_tgt) > 1) ||
+                         params_base.split_mode == LLAMA_SPLIT_MODE_TENSOR) &&
                         p.n_probs == 0 && common_grammar_value(p.grammar).empty() &&
                         !p.grammar_lazy && !p.reasoning_control && p.reasoning_budget_tokens < 0) {
                     slot.smpl_top_k.reset(llama_sampler_init_top_k_prefix(model_tgt, common_sampler_get(slot.smpl.get())));

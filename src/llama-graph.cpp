@@ -773,7 +773,9 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+        res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    }
 
     return res;
 }
@@ -4034,16 +4036,15 @@ static ggml_tensor * build_attn_iswa_impl(
 
     build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
 
-    // these nodes are added to the graph together so that they are not reordered
-    // by doing so, the number of splits in the graph is reduced
+    // expand k later to enable rope fusion which directly writes into k-v cache
     ggml_build_forward_expand(gf, q_cur);
-
-    if (k_cur) {
-        ggml_build_forward_expand(gf, k_cur);
-    }
 
     if (v_cur) {
         ggml_build_forward_expand(gf, v_cur);
+    }
+
+    if (k_cur) {
+        ggml_build_forward_expand(gf, k_cur);
     }
 
     // whole seq fits into batch in training mode
@@ -5007,9 +5008,15 @@ void llm_graph_context::build_sampling() const {
         const int32_t k = llama_sampler_backend_top_k(samplers.begin()->second);
         if (k > 0) {
             auto * logits = res->t_logits;
-            auto * ids    = ggml_top_k(ctx0, logits, k);
+            int32_t k_graph = k;
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                    model.dev_output() != nullptr &&
+                    ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_META) {
+                k_graph = k * (int32_t) ggml_backend_meta_dev_n_simple_devs(model.dev_output());
+            }
+            auto * ids    = ggml_top_k(ctx0, logits, k_graph);
             auto * rows   = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_rows);
-            auto * values = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, ids), k, n_rows);
+            auto * values = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, ids), k_graph, n_rows);
             ggml_build_forward_expand(gf, values);
 
             res->t_sampling_all = { ids, values };

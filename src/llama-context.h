@@ -97,6 +97,8 @@ struct llama_context {
     float * get_embeddings_layer_inp(uint32_t lid);
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor * get_layer_inp_dev_reader() const { return layer_inp_dev_reader ? layer_inp_dev_reader : layer_inp_dev; }
+    ggml_tensor * resolve_layer_inp_src() const;
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
@@ -291,7 +293,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_t sched_override = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -306,7 +308,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                    ggml_backend_sched_t   sched_override = nullptr) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -401,6 +404,10 @@ private:
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
 
+        // per-shard vocab offsets for distributed META top-k candidates
+        std::vector<llama_token> candidates_shard_offsets;
+        uint32_t                 candidates_shard_n_rows = 0;
+
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
     };
@@ -430,6 +437,8 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    ggml_backend_sched_ptr sched_inject;
+    ggml_backend_sched_t   sched_active = nullptr;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -489,9 +498,11 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    llm_graph_result_ptr gf_res_prev_inject;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    bool               gf_res_prev_inject_active = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -500,6 +511,7 @@ private:
     ggml_context_ptr        ctx_layer_inp_dev;
     ggml_backend_buffer_ptr buf_layer_inp_dev;
     ggml_tensor *           layer_inp_dev = nullptr;
+    ggml_tensor *           layer_inp_dev_reader = nullptr;
     ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
     ggml_backend_t          layer_inp_backend = nullptr;
 

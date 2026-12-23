@@ -1526,7 +1526,14 @@ static struct llama_sampler_i llama_sampler_top_k_i = {
 };
 
 llama_sampler * llama_sampler_init_top_k_prefix(const llama_model * model, const llama_sampler * smpl) {
-    if (!smpl || smpl->iface != &llama_sampler_chain_i || ggml_backend_dev_type(model->dev_output()) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return nullptr;
+    }
+
+    const ggml_backend_dev_t dev_out = model->dev_output();
+    const enum ggml_backend_dev_type dev_type = ggml_backend_dev_type(dev_out);
+    const bool is_meta = dev_type == GGML_BACKEND_DEVICE_TYPE_META;
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && !is_meta) {
         return nullptr;
     }
 
@@ -1540,8 +1547,37 @@ llama_sampler * llama_sampler_init_top_k_prefix(const llama_model * model, const
         }
 
         const int32_t k = ((const llama_sampler_top_k *) entry.ptr->ctx)->k;
-        if (k > 128 || k >= llama_vocab_n_tokens(llama_model_get_vocab(model))) {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        if (k > 128 || k >= n_vocab) {
             return nullptr;
+        }
+
+        if (is_meta) {
+            ggml_backend_dev_t dev_buf = (model->output != nullptr && model->output->buffer != nullptr)
+                ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model->output->buffer))
+                : nullptr;
+            if (dev_buf == nullptr || ggml_backend_dev_type(dev_buf) != GGML_BACKEND_DEVICE_TYPE_META ||
+                    model->output->ne[1] != n_vocab) {
+                return nullptr;
+            }
+            const size_t n_devs = ggml_backend_meta_dev_n_simple_devs(dev_out);
+            if (n_devs < 2 || (int64_t) k * (int64_t) n_devs > n_vocab) {
+                return nullptr;
+            }
+            int64_t sum_ne1 = 0;
+            for (size_t j = 0; j < n_devs; ++j) {
+                if (ggml_backend_dev_type(ggml_backend_meta_dev_get_simple_dev(dev_out, j)) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    return nullptr;
+                }
+                const ggml_tensor * shard = ggml_backend_meta_get_simple_tensor(model->output, j);
+                if (shard == nullptr || shard->ne[1] < k) {
+                    return nullptr;
+                }
+                sum_ne1 += shard->ne[1];
+            }
+            if (sum_ne1 != n_vocab) {
+                return nullptr;
+            }
         }
 
         auto * prefix = llama_sampler_chain_init(chain->params);
@@ -1549,6 +1585,17 @@ llama_sampler * llama_sampler_init_top_k_prefix(const llama_model * model, const
         return prefix;
     }
     return nullptr;
+}
+
+int32_t llama_sampler_top_k_only(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || llama_sampler_chain_n(smpl) != 1) {
+        return 0;
+    }
+    const auto & entry = ((const llama_sampler_chain *) smpl->ctx)->samplers.front();
+    if (entry.ptr->iface != &llama_sampler_top_k_i) {
+        return 0;
+    }
+    return ((const llama_sampler_top_k *) entry.ptr->ctx)->k;
 }
 
 int32_t llama_sampler_backend_top_k(const llama_sampler * smpl) {
