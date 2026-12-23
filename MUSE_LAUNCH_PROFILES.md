@@ -238,6 +238,11 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8081 $EXTRA
 ```
 
+1M-context variants (omit `-devd CUDA0` and `--spec-draft-n-ubatch 64`, raise `-ub 1024`):
+
+- `2 x 512k`: `-c 1048576 -np 2 -ts 58,42 -ub 1024` (29.0 / 21.5 GiB peak; 1-stream 21.9 ms/rd, 3038 tok/s pp; 2-stream 31.7 ms/rd, 204 tok/s steady / 102-112 tok/s per stream, 39.3 s cold wall). Stays inside 16-row `mmq-few`.
+- `4 x 256k`: `-c 1048576 -np 4 -ts 55,45 -ub 1024` (27.5 / 22.3 GiB peak; 1-stream 22.2 ms/rd, 3221 tok/s pp; 4-stream 50.8 ms/rd, 253 tok/s steady, 3311 tok/s cold pp, 69.8 s cold wall; or `-ts 58,42` for 28.7 / 21.1 GiB and 21.9 / 49.1 ms/rd).
+
 ## 4090 + 3090: Q6, 4 streams, layer split (port 8080)
 
 4 x 128k. Uses 20.4 GB and 19.6 GB. Same line for 2 x 256k with `-np 2` (20.8 GB and 19.9 GB).

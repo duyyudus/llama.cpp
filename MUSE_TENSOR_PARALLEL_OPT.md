@@ -61,6 +61,25 @@ Measured 2026-12-23 at `-c 2097152 -np 4` (`xhigh`, temperature 1.0, seed 42, wi
 
 Note: the `NCCL AR TP` row disables custom AllReduce, prefill overlap, and scratch conversion via env vars, while keeping the compiled META LRU graph cache (0 reallocs), aligned splits, fused norms, `dflash2_conv`, and `mmq-few` kernels. Even at `66,34` / `70,30`, patched tensor split beats both a single PRO 5000 (+23.6% faster 1-stream decode round, +13.4% faster 4-stream decode round, 15.7% shorter cold wall at `-ub 1024`) and layer split, and matches or exceeds the single-PRO-5000 NVFP4 `4 x 512k` decode rates (`143 tok/s` 1-stream, `229 tok/s` 4-stream) at `Q6_K_XL`.
 
+## PRO 5000 + 4090: 4 x 256k and 2 x 512k (-c 1048576)
+
+Halving total KV cache to 1M tokens (`-c 1048576`, ~13.4 GiB total = ~6.7 GiB per GPU) frees ~6.7 GiB on the RTX 4090, restoring balanced `-ts 55,45` / `-ts 58,42` splits, `-ub 1024`, and tensor-split DFlash (no `-devd CUDA0` or `--spec-draft-n-ubatch` needed) with 2-3 GiB of 4090 headroom.
+
+Measured 2026-12-23 (`xhigh`, temperature 1.0, seed 42, without `ngram-mod`, 0 graph reallocs across all runs). `4 x 256k` uses all four long prompts (`111.5k` prompt + `4 x 2048` out); `2 x 512k` uses `feature` + `bugs` (`59.1k` prompt + `2 x 2048` out):
+
+| Setup (`-c 1048576`) | N-stream cold wall | N-stream cold eff pp | N-act decode, ms/rd | N-act steady decode, tok/s | 1-stream feature (pp / ms/rd) | Peak VRAM (PRO 5000 / 4090) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `4 x 256k` TP `-ts 55,45 -ub 1024` (no `-devd`) | 69.8 s | 3311 | 50.8 ms | 253.2 | 3221 / 22.2 ms | 27.5 / 22.3 GiB |
+| `4 x 256k` TP `-ts 58,42 -ub 1024` (no `-devd`) | 71.0 s | 3031 | 49.1 ms | 248.5 | 3055 / 21.9 ms | 28.7 / 21.1 GiB |
+| `2 x 512k` TP `-ts 58,42 -ub 1024` (no `-devd`) | 39.3 s | 3080 | 31.7 ms | 204.4 | 3038 / 21.9 ms | 29.0 / 21.5 GiB |
+| `2 x 512k` TP `-ts 55,45 -ub 1024` (no `-devd`) | 40.0 s | 3240 | 32.6 ms | 203.5 | 3198 / 22.3 ms | 27.8 / 22.6 GiB |
+| `2 x 512k` Single PRO 5000 (`-sm none -ub 512`) | 52.7 s | 2200 | 37.6 ms | 174.1 | 2192 / 29.3 ms | 44.7 / 0.0 GiB |
+
+Key takeaways at `-c 1048576`:
+
+- `2 x 512k` is the overall sweet spot: `2 x 8 = 16` verification rows stay inside `mmq-few` (`<= 24` rows), keeping full `1 x 128k` single-stream speed (`21.9 ms/rd`, `3038-3198 tok/s` pp) while running two concurrent 512k streams at `31.7 ms/rd` (`102-112 tok/s` per stream, `204 tok/s` steady, 25.3% shorter cold wall than a single PRO 5000).
+- `4 x 256k` boosts 4-stream cold prefill by +22-27% (`3311 tok/s`, cutting cold wall from `77.5 s -> 69.8 s`) and restores full 1-stream speed (`21.9 ms/rd`, `3221 tok/s` pp), while freeing ~2.5 GiB on the 4090. Four-active decode stays around `49-51 ms/rd` (~`250 tok/s`) because 32 rows fall out of `mmq-few` into generic `mmq`, where the Blackwell PRO 5000 is faster relative to the 4090 (~`64/36` balance) and tensor-split draft adds 10 extra 32-row AllReduces.
+
 ## 4090 + 3090: single stream (128k)
 
 Measured 2026-12-23 on `CUDA_VISIBLE_DEVICES=1,2` (`feature` prompt, 31,446 tokens, seed 42, 2048 output tokens, `xhigh`, temperature 1.0, without `ngram-mod`):
@@ -103,5 +122,5 @@ Both prefill and decode BF16-wire KLD stay slightly below the baseline NCCL FP32
 
 ## Remaining hardware limits
 
-- On `PRO 5000 + 4090` at 128k (`-ts 55,45`), remaining time is near hardware ceilings: RTX 4090 VRAM bandwidth on `mul_mat_q_few` (~90-95% peak) and PCIe Gen4 x8 bandwidth on `wo` prefill AllReduce and decode AR (~18.5 us/call).
-- On `PRO 5000 + 4090` at `4 x 512k`, the 50/50 KV split caps the 4090 at 30-34% weight share, making the PRO 5000's 66-70% matmul share and ~111k KV reads the dominant bottleneck (~48 ms/rd).
+- On `PRO 5000 + 4090` at 128k (`-ts 58,42`), single-stream decode (`21.5 ms/rd`) is within ~`1 ms` (~95%) of the raw VRAM + PCIe floor (`~12.8 ms` weight reads + `~1.7 ms` attention/norms + `~1.9 ms` for 104 ARs at ~`18.5 us/call` + `~3.5-4.0 ms` DFlash2 draft). Single-stream prefill (`3214-3229 tok/s`) is at ~80-85% of ideal 2-GPU Q6 scaling, limited by PCIe Gen4 x8 AllReduce tail on `wo` and Q6 MMQ compute.
+- At `-np 4` (32 verification rows = `4 x 8`), two separate gaps remain: at `4 x 512k`, the 50/50 KV split caps the 4090 at 30-34% weight share; and for any `-np 4` run, 32 rows exceed `mmq-few`'s 24-row cap (`MMQ_FEW_MAX_NCG = 3` in [mmq-few.cu](ggml/src/ggml-cuda/mmq-few.cu#L27)), falling back to generic `mmq` without grouped projections or direct `q8_1` scratch fusion, plus ~44 MB/round of non-overlapped 32-row AllReduces.
