@@ -107,6 +107,55 @@ CUDA_VISIBLE_DEVICES=2 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8082 $EXTRA
 ```
 
+## 4090 + 3090: Q4, tensor split, 2 streams x 512k (port 8080)
+
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 1893 tok/s prefill and 22.66 ms/rd (133.5 tok/s, 3.04 tok/rd) with one stream; 29.81 ms/rd (218.4 tok/s steady / 211.0 tok/s effective, 107-112 tok/s per stream) and 49.80 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 1890 tok/s prefill / 22.80 ms/rd (144.3 tok/s) and 2-stream runs at 30.18 ms/rd (212.0 tok/s steady / 204.2 tok/s effective, 50.05 s cold wall). Peak VRAM is 20.1 GiB on the 4090 and 19.8 GiB on the 3090 (~4 GiB free on each GPU).
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA1 \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
+  --spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16 \
+  -ngl all -sm tensor -ts 55,45 -b 8192 -ub 1024 -fa on -fit off \
+  -c 1048576 -np 2 --jinja \
+  --host 127.0.0.1 --port 8080 $EXTRA
+```
+
+Placing `--mmproj` on `CUDA1` (3090) balances VRAM against the 4090's 55% weight share, and leaving DFlash2 tensor-split (no `-devd`) matches or beats `-devd CUDA0` while saving ~1.3 GiB on the 4090. Keeping `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16` caps single-stream verification at 24 rows (inside `mmq-few`). Optional variants at `-c 1048576`:
+
+- Lower VRAM (`-ub 512`): 18.7 / 18.5 GiB peak, same decode round time (22.64 / 29.70 ms/rd), ~8% slower prefill (1778 tok/s).
+- `4 x 256k` (`-np 4`): 19.8 / 19.5 GiB peak, 1881 tok/s cold eff prefill, 47.37 ms/rd (256.9 tok/s steady / 209.0 tok/s effective), 92.52 s cold wall across all four >25k prompts (`ngram-mod` off).
+- `1 x 1M` (`-np 1`): same single-stream speed as `2 x 512k`.
+
+### Dual-24GB Q4 tensor split tuning and 2 x 500k benchmark
+
+Measured 2026-12-24 on commit `07b7d6201` (4090 + 3090 at 300 W limits, 3090 at PCIe x4, no P2P) using the >25k prompts (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA1`.
+
+| Config (`-c 1048576`, `-sm tensor`) | 1-stream `feature` (pp / ms/rd) | N-stream cold eff pp | N-stream cold wall | N-act decode, ms/rd | N-act steady / eff decode | Peak VRAM (4090 / 3090) |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `2 x 512k` `-ts 50,50 -ub 1024` (no ngram) | 1877 / 23.36 ms | 1868 | 50.48 s | 30.64 ms | 211.3 / 204.6 tok/s | 19.6 / 20.3 GiB |
+| `2 x 512k` `-ts 52,48 -ub 1024` (no ngram) | 1886 / 23.12 ms | 1879 | 51.88 s | 30.21 ms | 207.9 / 205.1 tok/s | 19.7 / 20.2 GiB |
+| `2 x 512k` `-ts 55,45 -ub 512` (no ngram) | 1778 / 22.64 ms | 1767 | 53.62 s | 29.70 ms | 207.6 / 198.0 tok/s | 18.7 / 18.5 GiB |
+| `2 x 512k` `-ts 55,45 -ub 1024` (no ngram) | 1900 / 22.65 ms | 1887 | 49.80 s | 29.81 ms | 218.4 / 211.0 tok/s | 20.1 / 19.8 GiB |
+| `2 x 512k` `-ts 55,45 -ub 1024 -devd CUDA0` (no ngram) | 1901 / 22.89 ms | 1895 | 49.98 s | 29.70 ms | 226.2 / 216.0 tok/s | 21.3 / 18.2 GiB |
+| `2 x 512k` `-ts 56,44 -ub 1024` (no ngram) | 1919 / 23.07 ms | 1910 | 51.76 s | 30.16 ms | 210.7 / 203.5 tok/s | 20.4 / 19.5 GiB |
+| `2 x 512k` `-ts 58,42 -ub 1024` (no ngram) | 1937 / 23.26 ms | 1931 | 50.90 s | 29.86 ms | 215.5 / 217.5 tok/s | 20.8 / 19.1 GiB |
+| `2 x 512k` `-ts 60,40 -ub 1024` (no ngram) | 1936 / 23.34 ms | 1930 | 50.95 s | 29.90 ms | 219.3 / 217.3 tok/s | 20.8 / 19.1 GiB |
+| `2 x 512k` `-ts 52,48 -ub 2048` (no ngram) | 1856 / 23.29 ms | 1851 | 51.75 s | 30.70 ms | 202.6 / 191.9 tok/s | 22.5 / 22.9 GiB |
+| `2 x 512k` full launch (`-ts 55,45 -ub 1024` + ngram + `$EXTRA`) | 1890 / 22.80 ms | 1884 | 50.05 s | 30.18 ms | 212.0 / 204.2 tok/s | 20.1 / 19.8 GiB |
+| `4 x 256k` `-ts 55,45 -ub 1024` (no ngram) | - | 1881 | 92.52 s | 47.37 ms | 256.9 / 209.0 tok/s | 19.8 / 19.5 GiB |
+
+4-prompt single-stream breakdown on `2 x 512k` (`-ts 55,45 -ub 1024`, `ngram-mod` off, seed 42, 2048 out): `review` 1902 tok/s pp / 22.57 ms/rd (124.1 tok/s, 2.80 tok/rd), `feature` 1885 tok/s pp / 22.84 ms/rd (137.1 tok/s, 3.13 tok/rd), `bugs` 1893 tok/s pp / 22.64 ms/rd (146.6 tok/s, 3.32 tok/rd), `tests` 1892 tok/s pp / 22.61 ms/rd (128.3 tok/s, 2.90 tok/rd); combined 1893 tok/s pp, 133.5 tok/s decode, 3.04 tok/rd, 22.66 ms/rd mean.
+
+Full `2 x 500k` context stress test on the full launch line above (two distinct ~500k-token C++/CUDA source prompts from this repo filled into both slots simultaneously: `499,590` and `499,972` tokens live in KV cache, `xhigh`, temp 1.0, seed 42, 512 output tokens per decode pass):
+
+- Prefill 0 -> 500k: 977.3 tok/s (511.1 s for 499,445 tokens) on slot 0 and 975.6 tok/s (512.3 s for 499,827 tokens) on slot 1 while slot 0 kept its 500k KV cache.
+- 1-stream decode at 500k depth: 31.97 ms/rd (114.8 tok/s, 3.67 tok/rd).
+- 2-stream concurrent decode at 500k depth (~1.00M active KV tokens): 47.87 ms/rd (2-active, 156.5 tok/s steady `tg_3s` / 115.9 tok/s effective; 88.8 and 63.3 tok/s per stream).
+- Peak VRAM stayed flat at 20.0 GiB on the 4090 (`20,527 MiB`) and 19.8 GiB on the 3090 (`20,257 MiB`) with 0/0 graph reallocs.
+
 ## 4090 + 3090: Q6, layer split, 128k (port 8080)
 
 Long-prompt set: prefill 3070 tok/s, decode 75.0 tok/s. Uses 18.5 GB and 16.1 GB.
