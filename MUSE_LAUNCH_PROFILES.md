@@ -30,7 +30,7 @@ Do not use `--swa-full`: it removes the rollback limit, but needs about 39 KiB m
 
 ## PRO 5000: NVFP4, 4 streams x 512k (port 8081)
 
-Decode 143 tok/s with one stream, 229 tok/s total with four. Uses about 48 GB.
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, full Q8 verification): 20.3 ms/rd (150 tok/s) with one stream; 29.6 ms/rd (377 tok/s effective, 453 tok/s steady 4-active without `ngram-mod`) or 31.1 ms/rd (353 tok/s effective, 401 tok/s steady 4-active with the full launch line below) with four streams. Uses about 48.2 GiB with `-ub 512` (49.3 GiB with `-b 4096 -ub 1024`).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
@@ -44,17 +44,38 @@ CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8081 $EXTRA
 ```
 
-`ngram-mod` drafts by copying text from the context. It helped file edits and did not change new code in short-prompt tests. It is not yet measured on long prompts.
+Optional tuned flag: add `-b 4096 -ub 1024` for faster 4-stream cold prefill (49.3 s vs 50.8 s cold wall, +1.1 GiB VRAM).
 
-The `ngram-mod` limits keep verification at 24 tokens or fewer with one active stream. Larger batches use 4-bit FFN activations, see [MUSE_NVFP4_OPT.md](MUSE_NVFP4_OPT.md). The limits make copying slower: 293 against 337 tok/s when the model had to repeat 120 lines of a 31k token prompt (one run each, one stream). The speeds above were measured without these limits.
+`ngram-mod` drafts by copying text from the context. Verification batches now stay in Q8 activations at all batch sizes (including 32 and 64 rows, see [MUSE_NVFP4_OPT.md](MUSE_NVFP4_OPT.md)), so `--spec-ngram-mod-n-max 23` is no longer required for precision. On a 31k-token verbatim copy test at `xhigh` (1 stream, 2048 output tokens), keeping `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16` still ran faster (20.82 ms/rd, 6.48 tok/rd, 311.1 tok/s) than `--spec-ngram-mod-n-max 63` (21.78 ms/rd, 5.82 tok/rd, 267.0 tok/s) or uncapped defaults (21.93 ms/rd, 5.62 tok/rd, 256.4 tok/s) because shorter caps avoid verifying false long matches during reasoning.
 
 Thinking defaults to `xhigh`: a 178 line file edit took about 9000 tokens, against 2900 with `"chat_template_kwargs": {"reasoning_effort": "low"}` in the request.
 
-`-c` is the total, each stream gets `-c / -np`:
+`-c` is the total, each stream gets `-c / -np` (measured 2026-12-24 on the 4-prompt >25k set, `xhigh`, temp 1.0, `ngram-mod` off, `-ub 512`, full Q8 verification; add ~2.3 GiB for `--mmproj`):
 
-- 8 x 256k: `-c 2097152 -np 8` (48 GB, decode 267 tok/s total)
-- 4 x 256k: `-c 1048576 -np 4` (34 GB, decode 224 tok/s total)
-- 1 x 1M: `-c 1048576 -np 1` (35 GB, decode 145 tok/s, prefill 4008 tok/s)
+- 8 x 256k: `-c 2097152 -np 8` (46.2 GiB without mmproj, 52.6 ms/rd, 413 tok/s effective / 485 tok/s steady 8-active)
+- 4 x 256k: `-c 1048576 -np 4` (32.3 GiB without mmproj, 29.4 ms/rd, 380 tok/s effective / 484 tok/s steady 4-active)
+- 2 x 1M: `-c 2097152 -np 2` (46.0 GiB without mmproj, 24.1 ms/rd, 245 tok/s effective / 259 tok/s steady 2-active; full launch with `--mmproj` + `ngram-mod` + `$EXTRA`: 48.3 GiB, 25.0 ms/rd, 283 tok/s effective / 293 tok/s steady, >142 tok/s per stream)
+- 1 x 1M: `-c 1048576 -np 1` (32.6 GiB without mmproj, 20.3 ms/rd, 150 tok/s decode, 4061 tok/s warm / 4253 tok/s first-prompt prefill)
+
+### PRO 5000 NVFP4 engine and kernel optimization
+
+Measured 2026-12-24 on the PRO 5000 (300 W limit, CUDA 13.3) against commit `7b1434673` using the four >25k prompts (25,370 to 31,446 tokens; `2 x 1M` uses `feature` + `bugs`), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream (`512` for 8x256k). Every run had 0/0 graph reallocs. Baseline `4 x 512k` and `8 x 256k` fell back to Q4 FFN activations above 24 rows; patched runs use full Q8 verification at all stream counts while running faster. See [MUSE_NVFP4_OPT.md](MUSE_NVFP4_OPT.md) for patch details, logit parity, and WikiText-2 perplexity/KLD checks.
+
+| Profile | Build | Round time (all active) | Tok/rd (range) | Steady / eff decode | Cold wall | VRAM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 x 1M (`-ub 512`, no ngram) | 7b1434673 | 20.60 ms/rd | 3.08 (2.49-3.53) | 149.6 tok/s | - | 32.6 GiB |
+| 1 x 1M (`-ub 512`, no ngram) | Patched | 20.34 ms/rd | 3.05 (2.49-3.43) | 150.0 tok/s | - | 32.6 GiB |
+| 1 x 1M (`-b 4096 -ub 1024`, no ngram) | Patched | 20.54 ms/rd | 2.91 (2.48-3.43) | 141.8 tok/s | - | 34.2 GiB |
+| 2 x 1M (`-ub 512`, no ngram) | Patched (full Q8) | 24.12 ms/rd | 2.92-3.31 | 259.0 / 244.8 tok/s | 30.12 s | 46.0 GiB |
+| 2 x 1M (`-b 4096 -ub 1024`, no ngram) | Patched (full Q8) | 24.24 ms/rd | 3.31-3.32 | 280.5 / 270.6 tok/s | 28.23 s | 47.7 GiB |
+| 2 x 1M (full launch + mmproj + ngram + `$EXTRA`, `-ub 512`) | Patched (full Q8) | 25.00 ms/rd | 3.56-3.58 | 292.6 / 282.6 tok/s | 31.14 s | 48.3 GiB |
+| 4 x 512k (`-ub 512`, no ngram) | 7b1434673 (Q4 FFN) | 42.35 ms/rd | 3.04-3.83 | ~320 / 301.4 tok/s | 58.24 s | 45.8 GiB |
+| 4 x 512k (`-ub 512`, no ngram) | Patched (full Q8) | 29.67 ms/rd | 2.96-4.19 | 453.1 / 377.3 tok/s | 50.80 s | 45.9 GiB |
+| 4 x 512k (`-b 4096 -ub 1024`, no ngram) | Patched (full Q8) | 29.84 ms/rd | 2.46-3.51 | 401.1 / 346.0 tok/s | 49.28 s | 47.0 GiB |
+| 4 x 512k (full launch + mmproj + ngram + `$EXTRA`, `-ub 1024`) | Patched (full Q8) | 31.07 ms/rd | 2.62-3.56 | 401.2 / 352.8 tok/s | 50.62 s | 49.3 GiB |
+| 4 x 256k (`-ub 512`, no ngram) | Patched (full Q8) | 29.38 ms/rd | 2.96-4.19 | 483.7 / 380.4 tok/s | 48.81 s | 32.3 GiB |
+| 8 x 256k (`-ub 512`, no ngram, 512 tok) | 7b1434673 (Q4 FFN) | 69.64 ms/rd | 2.58-3.98 | ~360 / 293.0 tok/s | - | 46.2 GiB |
+| 8 x 256k (`-ub 512`, no ngram, 512 tok) | Patched (full Q8) | 52.61 ms/rd | 2.70-4.37 | 484.6 / 413.4 tok/s | - | 46.2 GiB |
 
 ## 4090: Q4, 256k, mmproj on the 3090 (port 8080)
 

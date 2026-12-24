@@ -84,11 +84,67 @@ Distance from F16, same replay method as above, but each prompt was read with it
 
 Both types use the same F16 attention kernel, and Q8 values are converted to F16 inside it. From 28k to 240k, F16 processes KV data at only about 240 GB/s, far below the 1237 GB/s read limit, so less data does not help. The Q8 loader also has no asynchronous copy. Not tested: quality above 31k tokens and the 24 GB cards.
 
+### Multi-stream batching, scratch fusion, Q8 verification above 24 rows, and Blackwell shared-y kernels (2026-12-24)
+
+Changes on top of `7b1434673` (PRO 5000, SM 12.0, 300 W limit, CUDA 13.3):
+
+- GPU batched top-k enabled for `LLAMA_SPLIT_MODE_NONE` and multi-stream `LLAMA_SPLIT_MODE_LAYER` (`tools/server/server-context.cpp`, `src/llama-graph.cpp`).
+- Batched multi-stream DFlash2 drafting and equal-length `use_dev_features` injection in one CUDA Graph (`src/llama-kv-cache.cpp`, `src/llama-kv-cache-iswa.cpp`, `common/speculative.cpp`). Verified via `nsys`: 100% of target and batched DFlash2 kernels run in CUDA Graphs.
+- Direct `nvfp4_order` `mmq_few` scratch fusion in fused RMS norm and SwiGLU (`ggml/src/ggml-cuda/fusion.cu`, `norm.cu`, `unary.cu`) with coalesced 16-byte `int4` stores (`STACK: 0`), removing 209 of 211 standalone `quantize_mmq_few_q8_1` launches per round.
+- Graph-level Q8 verification above 24 rows: verification batches (`n_outputs == n_tokens`) mark NVFP4 matmuls as `GGML_PREC_Q8` in `src/llama-graph.cpp` (and shared NVFP4 `lm_head` in `src/models/dflash.cpp`). Prefill batches (`n_outputs < n_tokens`) remain unchanged.
+- Vectorized FP8 scale conversion in `load_tiles_nvfp4` (`ggml/src/ggml-cuda/mmq-load-tiles.cuh`), `Q8_0` `ncg = 4` stream kernel, and Blackwell `cp.async` shared-`y` `mul_mat_q_few_nvfp4_smem_y` kernels for `ncg = 4..8` (25 to 64 rows) in `ggml/src/ggml-cuda/mmq-few.cu` (`STACK: 0`, `REG: 115..152`, PDL `x` prefetch). For 32 rows, `ffn_gate+up` dropped from 220 to 159 us (75.9% DRAM), `ffn_down` from 113 to 84 us (70.4% DRAM), `attn QKVg` from 72 to 47 us, and `attn_wo` from 30 to 19 us.
+
+Target-only Q8 verification pass time (2k context, 10-run average, default env without `GGML_CUDA_MMQ_PREC`):
+
+| Batch rows | Target verify (full Q8) |
+| --- | ---: |
+| 8 | 15.76 ms |
+| 24 | 21.90 ms |
+| 32 | 21.62 ms |
+| 48 | 35.35 ms |
+| 64 | 38.91 ms |
+
+Logit parity, WikiText-2 perplexity/KLD, and unit tests:
+
+- Replay against `7b1434673` default precision at 1, 7, 8, 16, 24, and 512 rows: 6/6 bitwise equal (`bit_diff = 0`, `max_kl = 0.0`, top-1 match). Prefill precision is unchanged.
+- Replay verification batches (`n_outputs == n_tokens`, default env) against `7b1434673` under `GGML_CUDA_MMQ_PREC=q8` at 8, 24, 25, 32, 64, and 65 rows: 6/6 full Q8 (`max_kl = 1.33e-3 .. 2.10e-3`, top-1 match; identical floor across 8 to 65 rows due to `ref_q8` using MMVQ on `lm_head` vs `mmq_few`).
+- `test-backend-ops` on CUDA0: `MUL_MAT` (230/230 default `nvfp4|q8_0`, 94/94 `nvfp4` Q8), `RMS_NORM` (121/121), `GLU|SWIGLU|FUSE|RMS_NORM_MUL|RMS_NORM_ADD|CONV|GROUP` passed; `test-backend-sampler` passed.
+- WikiText-2 (`wiki.test.raw`, `-c 512 -fa on`, F16 KV, full 563 chunks at `-b 512 -ub 512` default: `PPL = 6.8991 +/- 0.04696`). Per-batch-shape KLD and PPL over 32 chunks (8,192 scored tokens) against `-b 8 -ub 8` `GGML_CUDA_MMQ_PREC=q8` (`PPL = 6.2223 +/- 0.1791`, bitwise equal to `7b1434673`):
+
+| Mode and batch size | Mean PPL (32 chunks) | Mean KLD vs `b=8 Q8` | Same top-1 | Notes |
+| --- | ---: | ---: | ---: | --- |
+| Default, `-b 8 -ub 8` | 6.2223 | 0.000000 | 100.00% | `ncg = 1` Q8, exact match |
+| Default, `-b 16 -ub 16` | 6.2222 | 0.000592 | 99.09% | `ncg = 2` Q8 (bitwise equal to `7b1434673`) |
+| `PREC=q8`, `-b 32 -ub 32` | 6.2196 | 0.000581 | 99.01% | New `smem_y<4>` Q8 kernel across all 512 tokens |
+| `PREC=q8`, `-b 64 -ub 64` | 6.2242 | 0.000518 | 99.07% | New `smem_y<8>` Q8 kernel across all 512 tokens |
+| Default, `-b 32 -ub 32` | 6.2265 | 0.002438 | 97.90% | Q4 prefill (`pos < 256`) + new Q8 verify (`pos >= 256`) |
+| Default, `-b 64 -ub 64` | 6.2338 | 0.002509 | 98.04% | Q4 prefill (`pos < 256`) + new Q8 verify (`pos >= 256`) |
+| Default, `-b 512 -ub 512` | 6.3112 | 0.020907 | 94.01% | Standard Q4 FFN prefill (bitwise equal to `7b1434673`) |
+| `PREC=q4`, `-b 32 -ub 32` | 6.3807 | 0.032188 | 92.82% | All-Q4 contrast (FFN + attention Q4) |
+
+End-to-end PRO 5000 results (>25k prompts, `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, `ngram-mod` off, `-ub 512`, 0/0 graph reallocs; see [MUSE_LAUNCH_PROFILES.md](MUSE_LAUNCH_PROFILES.md) for full table including `-ub 1024` and production launch):
+
+| Profile | 7b1434673 round time | Patched round time (full Q8) | Speedup | Effective / steady decode |
+| --- | ---: | ---: | ---: | ---: |
+| 1 x 1M (2048 tok x 4) | 20.60 ms/rd | 20.34 ms/rd | 1.01x | 150.0 tok/s (3.05 tok/rd) |
+| 2 x 1M (2048 tok x 2) | - | 24.12 ms/rd | - | 244.8 / 259.0 tok/s |
+| 4 x 512k (2048 tok x 4) | 42.35 ms/rd (Q4 FFN) | 29.67 ms/rd | 1.43x | 377.3 / 453.1 tok/s |
+| 4 x 256k (2048 tok x 4) | - | 29.38 ms/rd | - | 380.4 / 483.7 tok/s |
+| 8 x 256k (512 tok x 8) | 69.64 ms/rd (Q4 FFN) | 52.61 ms/rd | 1.32x | 413.4 / 484.6 tok/s |
+
+Tried and dropped:
+
+- Loop reorder and removing `dA` in `mmq-vec-dot.cuh`: register pressure stayed at 255 / spilled local memory.
+- 1-unit ring stage for `ncg = 1` in `mmq-few.cu`: slowed single-stream from 20.03 to 20.82 ms/rd.
+- Dynamic `bar.sync %0, 64` in `mmq-few.cu`: reserved all 16 hardware barriers per block, capping occupancy at 1 block/SM (fixed with compile-time `bar.sync 1/2, 128`).
+- 2 K-warps x 2 C-warps without shared `y`: halved K-warps on `ffn_down` and slowed 4-stream rounds to 36.90 ms/rd.
+- `#pragma unroll 1` on `xs[k]` in `norm.cu`: caused 32-byte stack spill.
+
 ## Priorities
 
-1. Keep one-stream verification at 24 rows or fewer with `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16`. The default minimum of 48 would drop shorter matches. Up to three streams with seven drafts also fit, if no prompt is read in the same batch and no long `ngram-mod` draft is used.
-2. Fix Q8 verification above 24 rows only if four or more streams become common.
-3. For more single-stream speed, use a better draft model. More kernel work has little left to gain.
+1. Q8 verification above 24 rows is fixed at the graph level; `4 x 512k` and `8 x 256k` run full Q8 verification at 29.7 ms/rd and 52.6 ms/rd. Keeping `--spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16` is still optional and slightly faster on `xhigh` copy workloads by avoiding false long matches during reasoning.
+2. Single-stream (`20.34 ms/rd`) is near the 1237 GB/s raw DRAM weight floor (~14.9 ms for target + draft weights plus 1.7 ms flash attention and 0.6 ms host idle). Further single-stream gains need a higher-acceptance draft model.
+3. With `kv_unified = false`, non-contiguous active slots (for example `{0, 1, 3}` after slot 2 finishes) currently split into two micro-batches in `llama_batch_allocr::split_equal`; compacting non-contiguous slot scheduling would eliminate that transient tail overhead.
 
 ## Allowed optimizations
 
