@@ -1,5 +1,32 @@
 # Muse Glimmer 1.5 30B launch lines
 
+## Index
+
+| Profile | Quant | Split | Context (streams) | 1-stream (pp / decode) | N-stream decode (all active) | VRAM |
+| --- | --- | --- | --- | --- | --- | --- |
+| [PRO 5000: NVFP4, 4 x 512k](#pro-5000-nvfp4-4-streams-x-512k-port-8081) | NVFP4 | Single | 2M (`4 x 512k`, `2 x 1M`, `8 x 256k`) | 4061 tok/s / 20.3 ms/rd (150 tok/s) | 4s: 29.6-31.1 ms/rd (401-453 steady) | 48.2 GiB |
+| [4090: Q4, 256k](#4090-q4-256k-mmproj-on-the-3090-port-8080) | Q4_K_XL | Single (mmproj on 3090) | 256k (`1 x 256k`) | 2887 tok/s / 24.47 ms/rd (131.3 tok/s) | - | 21.3 / 2.5 GiB |
+| [3090: Q4, 256k](#3090-q4-256k-mmproj-on-the-cpu-port-8082) | Q4_K_XL | Single (mmproj on CPU) | 256k (`1 x 256k`) | 1385 tok/s / 28.59 ms/rd (104.6 tok/s) | - | 21.2 GiB |
+| [4090 + 3090: Q4, 2 x 512k](#4090--3090-q4-tensor-split-2-streams-x-512k-port-8080) | Q4_K_XL | Tensor (`55,45`) | 1M (`2 x 512k`, `4 x 256k`) | 1892 tok/s / 21.36 ms/rd (141.7 tok/s) | 2s: 27.05 ms/rd (251 steady); 4s: 37.54 ms/rd (320 steady) | 20.1 / 19.8 GiB |
+| [PRO 5000 + 4090: Q4, 2 x 512k / 4 x 512k](#pro-5000--4090-q4-tensor-split-2-streams-x-512k-port-8081) | Q4_K_XL | Tensor (`58,42`) | 1M-2M (`2 x 512k`, `4 x 256k`, `4 x 512k`) | 3298 tok/s / 16.02 ms/rd (183.6 tok/s) | 2s: 19.09 ms/rd (359 steady); 4s: 24.68 ms/rd (504-534 steady) | 23.0 / 17.0 GiB (1M); 28.7 / 22.7 GiB (2M) |
+| [4090 + 3090: Q6, layer 128k](#4090--3090-q6-layer-split-128k-port-8080) | Q6_K_XL | Layer (`38,15`) | 128k (up to 512k) | 3070 tok/s / 39.7 ms/rd (75.0 tok/s) | - | 18.5 / 16.1 GB |
+| [3090 + 4090: Q6, layer 128k coding](#3090--4090-q6-layer-split-128k-for-coding-port-8080) | Q6_K_XL | Layer (`18,35`, rev) | 128k (`1 x 128k`) | 3302 tok/s / 39.8 ms/rd (77.5 tok/s) | - | 11.3 (3090) / 22.4 GiB (4090) |
+| [4090 + 3090: Q6, tensor 128k](#4090--3090-q6-tensor-split-128k-port-8080) | Q6_K_XL | Tensor (`55,45`) | 128k (`1 x 128k`) | 1876 tok/s / 28.0 ms/rd | - | 18.5 / 17.7 GiB |
+| [PRO 5000 + 4090: Q6, tensor 128k](#pro-5000--4090-q6-tensor-split-128k-port-8081) | Q6_K_XL | Tensor (`55,45` / `58,42`) | 128k (`1 x 128k`) | 3059-3214 tok/s / 21.5-21.8 ms/rd | - | 21.3 / 13.4 GiB |
+| [PRO 5000 + 4090: Q6, tensor 4 x 512k](#pro-5000--4090-q6-tensor-split-4-streams-x-512k-port-8081) | Q6_K_XL | Tensor (`66,34`) | 2M (`4 x 512k`, `2 x 512k`, `4 x 256k`) | 23.7 ms/rd (144 tok/s) | 4s: 48.2 ms/rd (254 steady); 2s (1M): 24.4 ms/rd (280.5 steady) | 36.4 / 23.6 GiB |
+| [4090 + 3090: Q6, layer 4 x 128k](#4090--3090-q6-4-streams-layer-split-port-8080) | Q6_K_XL | Layer (`35,18`) | 512k (`4 x 128k`, `2 x 256k`) | 75.6 tok/s | 4s: 129.2 tok/s steady | 20.4 / 19.6 GB |
+
+Notes and benchmark sections:
+- [Extra args for prompt cache reuse](#extra-args-for-prompt-cache-reuse)
+- [PRO 5000 NVFP4 engine and kernel optimization](#pro-5000-nvfp4-engine-and-kernel-optimization)
+- [Q4 engine and kernel optimization (before vs after)](#q4-engine-and-kernel-optimization-before-vs-after)
+- [Dual-24GB Q4 tensor split tuning and 2 x 500k benchmark](#dual-24gb-q4-tensor-split-tuning-and-2-x-500k-benchmark)
+- [PRO 5000 + 4090 Q4 tuning and 1M/2M benchmarks](#pro-5000--4090-q4-tuning-and-1m2m-benchmarks)
+- [Draft length at long context](#draft-length-at-long-context)
+- [Engine optimization for speculative decoding](#engine-optimization-for-speculative-decoding)
+- [Long-prompt comparison of the 4090 + 3090 Q6 profiles](#long-prompt-comparison-of-the-4090--3090-q6-profiles)
+- [Long-prompt set with 1, 2 and 4 streams](#long-prompt-set-with-1-2-and-4-streams)
+
 Measured 2026-12-20 on branch `opt/muse-glimmer-1.5-multi-cuda` (3c6cba0a6). Prefill speeds are for a 28k prompt unless stated otherwise.
 
 Benchmark rule from 2026-12-21: every test uses a prompt of more than 25k tokens at the default `xhigh` reasoning effort. Short and low-effort prompts do not show real work speed, so their results were removed. The three single-stream Q6 profiles on the 4090 + 3090 were measured again with a long-prompt set (see the comparison after the reversed profile). The other decode speeds in the profile headers predate this rule and need a new measurement before you compare profiles.
@@ -175,6 +202,51 @@ Full `2 x 500k` context stress test on the full launch line above (measured on c
 - 1-stream decode at 500k depth: 31.97 ms/rd (114.8 tok/s, 3.67 tok/rd).
 - 2-stream concurrent decode at 500k depth (~1.00M active KV tokens): 47.87 ms/rd (2-active, 156.5 tok/s steady `tg_3s` / 115.9 tok/s effective; 88.8 and 63.3 tok/s per stream).
 - Peak VRAM stayed flat at 20.0 GiB on the 4090 (`20,527 MiB`) and 19.8 GiB on the 3090 (`20,257 MiB`) with 0/0 graph reallocs.
+
+## PRO 5000 + 4090: Q4, tensor split, 2 streams x 512k (port 8081)
+
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 3298 tok/s prefill and 16.02 ms/rd (183.6 tok/s, 2.96 tok/rd; 206.8 tok/s on `feature`) with one stream; 19.09 ms/rd (358.5 tok/s steady / 348.6 tok/s effective, 179-186 tok/s per stream) and 30.94 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 3333 tok/s prefill / 16.12 ms/rd (201.6 tok/s) and 2-stream runs at 19.63 ms/rd (338.2 tok/s steady / 312.6 tok/s effective, 160-176 tok/s per stream, 30.97 s cold wall). Peak VRAM is 23.0 GiB (`23,565 MiB`) on the PRO 5000 and 17.0 GiB (`17,425 MiB`) on the 4090 (~6.5 GiB free on the 4090).
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA0 \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
+  --spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16 \
+  -ngl all -sm tensor -ts 58,42 -b 8192 -ub 1024 -fa on -fit off \
+  -c 1048576 -np 2 --jinja \
+  --host 127.0.0.1 --port 8081 $EXTRA
+```
+
+Placing `--mmproj` on `CUDA0` (PRO 5000) keeps 4090 VRAM low, and leaving DFlash2 tensor-split (no `-devd`) beats `-devd CUDA0` at both 1 and 2 streams. Optional variants:
+
+- `4 x 256k` (`-c 1048576 -np 4`): 22.7 / 16.7 GiB peak (`23,249 / 17,089 MiB`), 3278 tok/s cold eff prefill, 24.69 ms/rd (503.6 tok/s steady / 403.7 tok/s effective, 106-135 tok/s per stream), 52.80 s cold wall across all four >25k prompts (`ngram-mod` off); full launch with `ngram-mod` 23/16 + `$EXTRA`: 26.21 ms/rd (480.2 tok/s steady / 376.0 tok/s effective, 99-137 tok/s per stream), 52.73 s cold wall.
+- `4 x 512k` (`-c 2097152 -np 4 --spec-draft-n-ubatch 64`): fits with the same `-ts 58,42 -ub 1024` split and tensor-split draft at 28.7 / 22.7 GiB peak (`29,357 / 23,231 MiB`, ~880 MiB free on 4090), 3302 tok/s cold eff prefill, 24.68 ms/rd (534.2 tok/s steady / 413.2 tok/s effective), 52.95 s cold wall (`ngram-mod` off); full launch (`ngram-mod` 23/16 + `$EXTRA`): 25.40 ms/rd (477.6 tok/s steady / 392.2 tok/s effective), 51.92 s cold wall, 28.7 / 22.7 GiB peak. For extra 4090 headroom at `4 x 512k`, add `-devd CUDA0` (29.6 / 21.4 GiB peak, ~2.2 GiB free on 4090, 24.93 ms/rd) or use `-ub 512` (28.3 / 22.3 GiB peak, 24.67 ms/rd).
+- Faster prefill (`-ts 55,45`): 3527 tok/s 1-stream prefill (29.55 s 2-stream cold wall), ~0.5-1.5 ms/rd slower decode (`16.54 / 19.77 / 26.24 ms/rd` at 1/2/4 streams), 22.3 / 17.8 GiB peak.
+- Lower VRAM (`-ub 512`): 21.7 / 15.7 GiB peak at 1M, ~8% slower prefill (3113 tok/s), same decode round time (16.09 / 18.93 ms/rd).
+
+### PRO 5000 + 4090 Q4 tuning and 1M/2M benchmarks
+
+Measured 2026-12-24 on commit `6a85065aa` (PRO 5000 + 4090 at 300 W limits, CUDA 13.3) using the >25k 4-prompt set (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA0`.
+
+| Config (`-sm tensor`) | 1-stream `feature` (pp / ms/rd) | N-stream cold eff pp | N-stream cold wall | N-act decode, ms/rd | N-act steady / eff decode | Peak VRAM (PRO 5000 / 4090) |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| `2 x 512k` `-ts 55,45 -ub 1024` (no ngram) | 3527 / 16.54 ms | 3494 | 29.55 s | 19.77 ms | 319.1 / 299.7 tok/s | 22.3 / 17.8 GiB |
+| `2 x 512k` `-ts 58,42 -ub 1024` (no ngram) | 3375 / 16.06 ms | 3303 | 30.94 s | 19.09 ms | 358.5 / 348.6 tok/s | 23.0 / 17.0 GiB |
+| `2 x 512k` `-ts 60,40 -ub 1024` (no ngram) | 3325 / 16.10 ms | 3282 | 31.01 s | 19.11 ms | 357.1 / 348.3 tok/s | 23.0 / 17.0 GiB |
+| `2 x 512k` `-ts 58,42 -ub 1024 -devd CUDA0` (no ngram) | 3349 / 16.33 ms | 3316 | 31.19 s | 19.45 ms | 348.3 / 328.1 tok/s | 24.1 / 15.5 GiB |
+| `2 x 512k` `-ts 58,42 -ub 512` (no ngram) | 3113 / 16.09 ms | 3082 | 32.14 s | 18.93 ms | 362.3 / 354.9 tok/s | 21.7 / 15.7 GiB |
+| `2 x 512k` full launch (`-ts 58,42 -ub 1024` + ngram + `$EXTRA`) | 3333 / 16.12 ms | 3301 | 30.97 s | 19.63 ms | 338.2 / 312.6 tok/s | 23.0 / 17.0 GiB |
+| `4 x 256k` `-ts 55,45 -ub 1024` (no ngram) | - | 3399 | 52.56 s | 26.24 ms | 470.5 / 381.6 tok/s | 22.0 / 17.4 GiB |
+| `4 x 256k` `-ts 58,42 -ub 1024` (no ngram) | - | 3278 | 52.80 s | 24.69 ms | 503.6 / 403.7 tok/s | 22.7 / 16.7 GiB |
+| `4 x 256k` full launch (`-ts 58,42 -ub 1024` + ngram + `$EXTRA`) | - | 3273 | 52.73 s | 26.21 ms | 480.2 / 376.0 tok/s | 22.7 / 16.7 GiB |
+| `4 x 512k` `-ts 58,42 -ub 1024 --spec-draft-n-ubatch 64` (no ngram) | - | 3302 | 52.95 s | 24.68 ms | 534.2 / 413.2 tok/s | 28.7 / 22.7 GiB |
+| `4 x 512k` `-ts 58,42 -ub 1024 -devd CUDA0 --spec-draft-n-ubatch 64` (no ngram) | - | 3250 | 51.87 s | 24.93 ms | 485.5 / 372.0 tok/s | 29.6 / 21.4 GiB |
+| `4 x 512k` `-ts 58,42 -ub 512` (no ngram) | - | 3079 | 53.65 s | 24.67 ms | 521.0 / 406.6 tok/s | 28.3 / 22.3 GiB |
+| `4 x 512k` full launch (`-ts 58,42 -ub 1024 --spec-draft-n-ubatch 64` + ngram + `$EXTRA`) | - | 3243 | 51.92 s | 25.40 ms | 477.6 / 392.2 tok/s | 28.7 / 22.7 GiB |
+
+4-prompt single-stream breakdown on `2 x 512k` (`-ts 58,42 -ub 1024`, `ngram-mod` off, seed 42, 2048 out): `review` 3296 tok/s pp / 15.96 ms/rd (172.3 tok/s, 2.75 tok/rd), `feature` 3293 tok/s pp / 16.11 ms/rd (206.1 tok/s, 3.32 tok/rd), `bugs` 3301 tok/s pp / 16.01 ms/rd (173.7 tok/s, 2.78 tok/rd), `tests` 3304 tok/s pp / 16.00 ms/rd (186.2 tok/s, 2.98 tok/rd); combined 3298 tok/s pp, 183.6 tok/s decode, 2.96 tok/rd, 16.02 ms/rd mean.
 
 ## 4090 + 3090: Q6, layer split, 128k (port 8080)
 
