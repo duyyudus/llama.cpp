@@ -33,8 +33,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 // [TAG_CONVERT_SCRATCH] distinct type tags for mmq_few q8_1 layouts stored in scratch op_params[1]
-static constexpr int GGML_CUDA_CONVERT_TYPE_MMQ_FEW_D4  = (int) GGML_TYPE_COUNT + 1;
-static constexpr int GGML_CUDA_CONVERT_TYPE_MMQ_FEW_DS4 = (int) GGML_TYPE_COUNT + 2;
+static constexpr int GGML_CUDA_CONVERT_TYPE_MMQ_FEW_D4       = (int) GGML_TYPE_COUNT + 1;
+static constexpr int GGML_CUDA_CONVERT_TYPE_MMQ_FEW_DS4      = (int) GGML_TYPE_COUNT + 2;
+static constexpr int GGML_CUDA_CONVERT_TYPE_MMQ_FEW_NVFP4_D4 = (int) GGML_TYPE_COUNT + 3;
 
 static inline ggml_tensor * ggml_cuda_convert_scratch_any(const ggml_tensor * producer) {
     if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_GLU && producer->op != GGML_OP_ADD) || producer->extra == nullptr) {
@@ -45,15 +46,16 @@ static inline ggml_tensor * ggml_cuda_convert_scratch_any(const ggml_tensor * pr
     return scratch;
 }
 
-// Persistent consumer hint encoded in scratch->name as "cs:<ds_layout>:<min_ncols>:<allow_mmvq>"
-// where ds_layout is 0 (none), 1 (D4), or 2 (DS4).
-static inline void ggml_cuda_convert_scratch_set_hint(ggml_tensor * scratch, int ds_layout, int min_ncols, bool allow_mmvq) {
-    snprintf(scratch->name, sizeof(scratch->name), "cs:%d:%d:%d", ds_layout, min_ncols, allow_mmvq ? 1 : 0);
+// Persistent consumer hint encoded in scratch->name as "cs:<ds_layout>:<min_ncols>:<max_ncols>:<allow_mmvq>"
+// where ds_layout is 0 (none), 1 (D4), 2 (DS4), or 3 (NVFP4 D4).
+static inline void ggml_cuda_convert_scratch_set_hint(ggml_tensor * scratch, int ds_layout, int min_ncols, int max_ncols, bool allow_mmvq) {
+    snprintf(scratch->name, sizeof(scratch->name), "cs:%d:%d:%d:%d", ds_layout, min_ncols, max_ncols, allow_mmvq ? 1 : 0);
 }
 
-static inline void ggml_cuda_convert_scratch_get_hint(const ggml_tensor * scratch, int & ds_layout, int & min_ncols, bool & allow_mmvq) {
+static inline void ggml_cuda_convert_scratch_get_hint(const ggml_tensor * scratch, int & ds_layout, int & min_ncols, int & max_ncols, bool & allow_mmvq) {
     ds_layout  = 0;
     min_ncols  = 0;
+    max_ncols  = 0;
     allow_mmvq = true;
     const char * s = scratch->name;
     if (s[0] != 'c' || s[1] != 's' || s[2] != ':') {
@@ -64,13 +66,24 @@ static inline void ggml_cuda_convert_scratch_get_hint(const ggml_tensor * scratc
         ds_layout = 0;
         return;
     }
-    int v = 0;
     int p = 5;
+    int v = 0;
     while (s[p] >= '0' && s[p] <= '9') {
         v = v * 10 + (s[p] - '0');
         ++p;
     }
     min_ncols = v;
+    if (s[p] != ':') {
+        ds_layout = 0;
+        return;
+    }
+    ++p;
+    v = 0;
+    while (s[p] >= '0' && s[p] <= '9') {
+        v = v * 10 + (s[p] - '0');
+        ++p;
+    }
+    max_ncols = v;
     if (s[p] == ':' && (s[p + 1] == '0' || s[p + 1] == '1')) {
         allow_mmvq = (s[p + 1] == '1');
     }
@@ -82,7 +95,7 @@ void ggml_cuda_convert_add_scratch(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
 
-// [TAG_CONVERT_SCRATCH] the rows of src1 in mmq_few q8_1 layout (ds_layout: 1=D4, 2=DS4), or nullptr
+// [TAG_CONVERT_SCRATCH] the rows of src1 in mmq_few q8_1 layout (ds_layout: 1=D4, 2=DS4, 3=NVFP4 D4), or nullptr
 const void * ggml_cuda_convert_lookup_mmq_few(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int ds_layout);
 
 // move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)

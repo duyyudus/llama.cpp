@@ -1927,6 +1927,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (n_outputs == n_tokens && n_tokens > 0) {
+            ggml_prec_set_src(res, GGML_PREC_Q8, 1);
+        }
     }
 
     prec_policy.apply(res, w);
@@ -1992,6 +1995,9 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
 void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const {
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
+        if (n_outputs == n_tokens && n_tokens > 0) {
+            ggml_prec_set_src(res, GGML_PREC_Q8, 1);
+        }
     }
 
     // after the NVFP4 default, so that the policy can request a higher precision
@@ -4987,8 +4993,12 @@ void llm_graph_context::build_sampling() const {
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
+    bool single_seq_outputs = true;
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.output[i]) {
+            if (ubatch.n_seq_id[i] != 1) {
+                single_seq_outputs = false;
+            }
             sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
         }
     }
@@ -5001,12 +5011,36 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // A single top-k chain can select all verification rows in one pass, including empty prompt batches.
-    if (cparams.n_seq_max == 1 && samplers.size() == 1 && samplers.begin()->first == 0 &&
-            (n_rows == 0 || sampling_rows[0].size() == n_rows) &&
+    // Batch all output rows in one top-k pass when every active sequence uses the same top-k prefix.
+    if (!samplers.empty() && single_seq_outputs &&
             ggml_is_contiguous(res->t_logits) && ggml_nrows(res->t_logits) == n_rows) {
-        const int32_t k = llama_sampler_backend_top_k(samplers.begin()->second);
-        if (k > 0) {
+        int32_t k = 0;
+        bool all_same_top_k = true;
+        if (n_rows == 0) {
+            for (const auto & [seq_id, sampler] : samplers) {
+                const int32_t ks = llama_sampler_backend_top_k(sampler);
+                if (ks <= 0 || (k > 0 && ks != k)) {
+                    all_same_top_k = false;
+                    break;
+                }
+                k = ks;
+            }
+        } else {
+            for (const auto & [seq_id, rows] : sampling_rows) {
+                const auto it = samplers.find(seq_id);
+                if (it == samplers.end()) {
+                    all_same_top_k = false;
+                    break;
+                }
+                const int32_t ks = llama_sampler_backend_top_k(it->second);
+                if (ks <= 0 || (k > 0 && ks != k)) {
+                    all_same_top_k = false;
+                    break;
+                }
+                k = ks;
+            }
+        }
+        if (all_same_top_k && k > 0) {
             auto * logits = res->t_logits;
             int32_t k_graph = k;
             if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&

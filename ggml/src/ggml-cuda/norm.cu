@@ -6,6 +6,7 @@
 #include "norm.cuh"
 #include "convert.cuh"
 #include "fusion.cuh"
+#include "mmvq.cuh"
 #include "quantize.cuh"
 #include <cstdint>
 
@@ -127,9 +128,10 @@ struct rms_norm_convert_dst {
 struct alignas(4) rms_norm_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(rms_norm_i8x4) == 4);
 
-// Store 4 quantized values of column g at float4 index i in the mmq_few q8_1 layout (ncg = 1, ne2 = ne3 = 1).
+// Store 4 quantized values of column row at float4 index i in the mmq_few q8_1 layout (ne2 = ne3 = 1).
+// ds_layout: 1 = D4, 2 = DS4, 3 = NVFP4 D4.
 template <int ds_layout>
-static __device__ __forceinline__ void rms_norm_store_mmq_few(const float4 v, int4 * __restrict__ vy, const int i, const int g) {
+static __device__ __forceinline__ void rms_norm_store_mmq_few(const float4 v, int4 * __restrict__ vy, const int i, const int row, const int ncg) {
     if constexpr (WARP_SIZE == 32) {
         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         amax = warp_reduce_max<8>(amax);
@@ -147,46 +149,67 @@ static __device__ __forceinline__ void rms_norm_store_mmq_few(const float4 v, in
             sum = d * warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
         }
 
+        int q_int;
+        ggml_cuda_memcpy_1<4>(&q_int, &q);
+        if constexpr (ds_layout == 3) {
+            const int lane4  = threadIdx.x & 3;
+            const int base4  = (threadIdx.x & (WARP_SIZE - 1)) & ~3;
+            const int src_lo = __shfl_sync(0xFFFFFFFF, q_int, base4 + (lane4 >> 1));
+            const int src_hi = __shfl_sync(0xFFFFFFFF, q_int, base4 + (lane4 >> 1) + 2);
+            q_int = __byte_perm(src_lo, src_hi, (lane4 & 1) ? 0x7362 : 0x5140);
+        }
+
         const int unit = i / (QK_K / 4);
         const int iu   = (i % (QK_K / 4)) * 4;
         const int s    = iu / QK8_1;
         const int k    = iu % QK8_1;
-        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
-        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+        const int cg   = row / MMQ_FEW_NCOLS;
+        const int g    = row % MMQ_FEW_NCOLS;
+        int4 * yg = vy + (unit * ncg + cg) * MMQ_FEW_Q8_1_INT4;
+        const int q0 = q_int;
+        const int q1 = __shfl_down_sync(0xFFFFFFFF, q_int, 4);
+        const int q2 = __shfl_down_sync(0xFFFFFFFF, q_int, 8);
+        const int q3 = __shfl_down_sync(0xFFFFFFFF, q_int, 12);
+        if ((threadIdx.x & 12) == 0) {
+            yg[(s/2)*WARP_SIZE + 4*g + (threadIdx.x & 3)] = make_int4(q0, q1, q2, q3);
+        }
         if (k == 0) {
             int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-            if constexpr (ds_layout == 1) {
-                ((float *) ds)[2*(s % 2) + g % 2] = d;
-            } else {
+            if constexpr (ds_layout == 2) {
                 ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
+            } else {
+                ((float *) ds)[2*(s % 2) + g % 2] = d;
             }
         }
     }
 }
 
 template <int ds_layout>
-static __device__ __forceinline__ void rms_norm_zero_mmq_few(int4 * __restrict__ vy, const int i, const int g) {
+static __device__ __forceinline__ void rms_norm_zero_mmq_few(int4 * __restrict__ vy, const int i, const int row, const int ncg) {
     if constexpr (WARP_SIZE == 32) {
         const int unit = i / (QK_K / 4);
         const int iu   = (i % (QK_K / 4)) * 4;
         const int s    = iu / QK8_1;
         const int k    = iu % QK8_1;
-        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
-        const int zero = 0;
-        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &zero);
+        const int cg   = row / MMQ_FEW_NCOLS;
+        const int g    = row % MMQ_FEW_NCOLS;
+        int4 * yg = vy + (unit * ncg + cg) * MMQ_FEW_Q8_1_INT4;
+        if ((threadIdx.x & 12) == 0) {
+            yg[(s/2)*WARP_SIZE + 4*g + (threadIdx.x & 3)] = make_int4(0, 0, 0, 0);
+        }
         if (k == 0) {
             int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-            if constexpr (ds_layout == 1) {
-                ((float *) ds)[2*(s % 2) + g % 2] = 0.0f;
-            } else {
+            if constexpr (ds_layout == 2) {
                 ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(0.0f, 0.0f);
+            } else {
+                ((float *) ds)[2*(s % 2) + g % 2] = 0.0f;
             }
         }
     }
 }
 
-// RMS_NORM -> MUL with direct mmq_few q8_1 output (ncg = 1, ne2 = ne3 = 1).
-// Grid x is MMQ_FEW_NCOLS; blocks with row >= nrows zero-pad the mmq_few columns.
+// RMS_NORM -> MUL with direct mmq_few q8_1 output (ne2 = ne3 = 1).
+// Grid x is ncg * MMQ_FEW_NCOLS; blocks with row >= nrows zero-pad the mmq_few columns.
 template <typename T, int block_size, int vpt, int ds_layout>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32(
         const T *     x,
@@ -199,6 +222,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32
         const float   eps) {
     ggml_cuda_pdl_lc();
     const int row    = blockIdx.x;
+    const int ncg    = gridDim.x / MMQ_FEW_NCOLS;
     const int tid    = threadIdx.x;
     const int ncols4 = ncols / 4;
 
@@ -210,7 +234,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32
         for (int k = 0; k < vpt; ++k) {
             const int i = tid + k * block_size;
             if (i < ncols4) {
-                rms_norm_zero_mmq_few<ds_layout>(vy, i, row);
+                rms_norm_zero_mmq_few<ds_layout>(vy, i, row, ncg);
             }
         }
         return;
@@ -244,7 +268,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32
                 r = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.y)),
                                 ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(r.w)));
             }
-            rms_norm_store_mmq_few<ds_layout>(r, vy, i, row);
+            rms_norm_store_mmq_few<ds_layout>(r, vy, i, row, ncg);
         }
     }
 }
@@ -252,7 +276,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_mul_mmq_few_f32
 // Fused post-norm + residual add + pre-norm:
 //   add_dst  = RMS_NORM(x, eps1) * w1 + res
 //   mul2_dst = RMS_NORM(add_dst, eps2) * w2
-// convert_mode: 0 = none, 1 = mmq_few D4, 2 = mmq_few DS4, 3 = MMVQ block_q8_1.
+// convert_mode: 0 = none, 1 = mmq_few D4, 2 = mmq_few DS4, 3 = mmq_few NVFP4 D4, 4 = MMVQ block_q8_1.
 template <typename T, typename T_add, int block_size, int vpt, int convert_mode>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f32(
         const T *     x,
@@ -275,22 +299,25 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f3
         const float   eps2,
         void *        convert_ptr,
         const int64_t q8_stride_row) {
+    constexpr bool is_mmq_few = convert_mode >= 1 && convert_mode <= 3;
+
     ggml_cuda_pdl_lc();
     const int row    = blockIdx.x;
+    const int ncg    = is_mmq_few ? gridDim.x / MMQ_FEW_NCOLS : 1;
     const int tid    = threadIdx.x;
     const int ncols4 = ncols / 4;
 
     extern __shared__ float s_sum[];
     ggml_cuda_pdl_sync();
 
-    if constexpr (convert_mode == 1 || convert_mode == 2) {
+    if constexpr (is_mmq_few) {
         if (row >= nrows) {
             int4 * vy = (int4 *) convert_ptr;
 #pragma unroll
             for (int k = 0; k < vpt; ++k) {
                 const int i = tid + k * block_size;
                 if (i < ncols4) {
-                    rms_norm_zero_mmq_few<convert_mode>(vy, i, row);
+                    rms_norm_zero_mmq_few<convert_mode>(vy, i, row, ncg);
                 }
             }
             return;
@@ -359,19 +386,19 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f3
                         scale2*xs[k].z*m2.z,
                         scale2*xs[k].w*m2.w);
                     rms_norm_store4(mul2c, i, out);
-                    if constexpr (convert_mode == 1 || convert_mode == 2) {
+                    if constexpr (is_mmq_few) {
                         if constexpr (!std::is_same_v<T, float>) {
                             out = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.y)),
                                               ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(out.w)));
                         }
-                        rms_norm_store_mmq_few<convert_mode>(out, (int4 *) convert_ptr, i, row);
-                    } else if constexpr (convert_mode == 3) {
+                        rms_norm_store_mmq_few<convert_mode>(out, (int4 *) convert_ptr, i, row, ncg);
+                    } else if constexpr (convert_mode == 4) {
                         xs[k] = out;
                     }
                 }
             }
 
-            if constexpr (convert_mode == 3) {
+            if constexpr (convert_mode == 4) {
                 block_q8_1 * q8c = (block_q8_1 *) convert_ptr + row_linear * q8_stride_row;
 #pragma unroll
                 for (int k = 0; k < vpt; ++k) {
@@ -415,7 +442,7 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_add_rms_norm_f3
                 }
             }
 
-            if constexpr (block_size > WARP_SIZE && convert_mode != 1 && convert_mode != 2) {
+            if constexpr (block_size > WARP_SIZE && !is_mmq_few) {
                 __syncthreads();
             }
         }
@@ -1292,20 +1319,22 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
             ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
         int  few_ds_layout = 0;
         int  few_min_ncols = 0;
+        int  few_max_ncols = 0;
         bool allow_mmvq    = true;
-        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, few_max_ncols, allow_mmvq);
 
-        const int64_t nrows = ne01*ne02*ne03;
-        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
+        const int64_t nrows         = ne01*ne02*ne03;
+        const int64_t ncg           = (ne01 + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * ncg * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
 
-        if ((few_ds_layout == 1 || few_ds_layout == 2) &&
-                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= MMQ_FEW_NCOLS &&
+        if (few_ds_layout >= 1 && few_ds_layout <= 3 &&
+                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= few_max_ncols &&
                 ne00 % QK_K == 0 && ne00 <= 4*4096 && mmq_few_bytes <= ggml_nbytes(scratch) &&
                 mul_ncols == ne00 && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
                 ggml_cuda_is_aligned(rms_norm_src, 4*ts0) && ggml_cuda_is_aligned(mul_src, 16) &&
                 ((uintptr_t) mul_tensor->data % (4*ts0)) == 0) {
             const int n4 = (int) (ne00 / 4);
-            const dim3 blocks_num(MMQ_FEW_NCOLS, 1, 1);
+            const dim3 blocks_num((unsigned) (ncg * MMQ_FEW_NCOLS), 1, 1);
             auto launch_mmq_few = [&](auto * dst_d) {
                 using T = std::remove_pointer_t<decltype(dst_d)>;
                 const T * x_d = (const T *) rms_norm_src->data;
@@ -1326,8 +1355,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 };
                 if (few_ds_layout == 1) {
                     run(std::integral_constant<int, 1>{});
-                } else {
+                } else if (few_ds_layout == 2) {
                     run(std::integral_constant<int, 2>{});
+                } else {
+                    run(std::integral_constant<int, 3>{});
                 }
             };
             rms_norm_launch_typed(mul_tensor, launch_mmq_few);
@@ -1335,7 +1366,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-        if (allow_mmvq) {
+        if (allow_mmvq && nrows <= MMVQ_MAX_BATCH_SIZE) {
             rms_norm_convert_dst<block_q8_1> convert;
             convert.data           = (block_q8_1 *) scratch->data;
             convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
@@ -1491,37 +1522,42 @@ void ggml_cuda_op_rms_norm_add_rms_norm_fused(ggml_backend_cuda_context & ctx,
     int     convert_mode  = 0;
     void *  convert_ptr   = nullptr;
     int64_t q8_stride_row = 0;
+    int64_t few_ncg       = 1;
 
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul2);
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         int  few_ds_layout = 0;
         int  few_min_ncols = 0;
+        int  few_max_ncols = 0;
         bool allow_mmvq    = true;
-        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+        ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, few_max_ncols, allow_mmvq);
 
-        const int64_t nrows = ne01 * ne02 * ne03;
-        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
+        const int64_t nrows         = ne01 * ne02 * ne03;
+        const int64_t cand_ncg      = (ne01 + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+        const size_t  mmq_few_bytes = (ne00 % QK_K == 0) ? (size_t) (ne00 / QK_K) * cand_ncg * MMQ_FEW_Q8_1_INT4 * sizeof(int4) : 0;
 
-        if ((few_ds_layout == 1 || few_ds_layout == 2) &&
-                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= MMQ_FEW_NCOLS &&
+        if (few_ds_layout >= 1 && few_ds_layout <= 3 &&
+                ne02 == 1 && ne03 == 1 && ne01 >= few_min_ncols && ne01 <= few_max_ncols &&
                 ne00 % QK_K == 0 && mmq_few_bytes <= ggml_nbytes(scratch)) {
             convert_mode = few_ds_layout;
             convert_ptr  = scratch->data;
+            few_ncg      = cand_ncg;
             ctx.convert_scratch_set(scratch, ne01, (ggml_type) (GGML_TYPE_COUNT + few_ds_layout));
-        } else if (allow_mmvq && ne00 % QK8_1 == 0) {
+        } else if (allow_mmvq && nrows <= MMVQ_MAX_BATCH_SIZE && ne00 % QK8_1 == 0) {
             q8_stride_row = GGML_PAD(ne00, MATRIX_ROW_PADDING) / QK8_1;
             if (nrows * q8_stride_row * (int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
-                convert_mode = 3;
+                convert_mode = 4;
                 convert_ptr  = scratch->data;
                 ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
             }
         }
     }
 
+    const bool is_mmq_few = convert_mode >= 1 && convert_mode <= 3;
     const dim3 blocks_num(
-        (convert_mode == 1 || convert_mode == 2) ? (unsigned) MMQ_FEW_NCOLS : (unsigned) ne01,
-        (convert_mode == 1 || convert_mode == 2) ? 1u : (unsigned) MIN(ne02, UINT16_MAX),
-        (convert_mode == 1 || convert_mode == 2) ? 1u : (unsigned) MIN(ne03, UINT16_MAX));
+        is_mmq_few ? (unsigned) (few_ncg * MMQ_FEW_NCOLS) : (unsigned) ne01,
+        is_mmq_few ? 1u : (unsigned) MIN(ne02, UINT16_MAX),
+        is_mmq_few ? 1u : (unsigned) MIN(ne03, UINT16_MAX));
     const int n4 = (int) (ne00 / 4);
     cudaStream_t stream = ctx.stream();
 
@@ -1551,6 +1587,7 @@ void ggml_cuda_op_rms_norm_add_rms_norm_fused(ggml_backend_cuda_context & ctx,
                 case 1:  launch_mode(std::integral_constant<int, 1>{}); break;
                 case 2:  launch_mode(std::integral_constant<int, 2>{}); break;
                 case 3:  launch_mode(std::integral_constant<int, 3>{}); break;
+                case 4:  launch_mode(std::integral_constant<int, 4>{}); break;
                 default: launch_mode(std::integral_constant<int, 0>{}); break;
             }
         };

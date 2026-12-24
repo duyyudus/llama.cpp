@@ -1171,6 +1171,7 @@ protected:
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
+    virtual bool needs_context_features() const { return false; }
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
 public:
@@ -1241,6 +1242,60 @@ public:
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+
+        // Batch equal-length multi-sequence device-feature injections into one decode call.
+        if (use_dev_features && !needs_context_features() && swa_bound == 0) {
+            int32_t n_active   = 0;
+            int32_t n_rows_eq  = -1;
+            int32_t total_rows = 0;
+            bool    can_batch  = true;
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+                const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                if (has_embeddings && n_rows > 1 && pos_pinned) {
+                    continue;
+                }
+                if (n_rows_eq < 0) {
+                    n_rows_eq = n_rows;
+                } else if (n_rows != n_rows_eq) {
+                    can_batch = false;
+                    break;
+                }
+                total_rows += n_rows;
+                ++n_active;
+            }
+
+            if (can_batch && n_active >= 2 && total_rows <= n_ubatch) {
+                batch_inject.clear();
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    if (has_embeddings && n_rows > 1 && pos_pinned) {
+                        continue;
+                    }
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        const int32_t   row        = i_batch_beg[seq_id] + i;
+                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    }
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: llama_process(ctx_dft) batched inject failed rc=%d (n_tokens=%d)\n",
+                            __func__, rc, (int) total_rows);
+                    return false;
+                }
+                return true;
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
@@ -1482,6 +1537,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     }
 
 protected:
+    bool needs_context_features() const override { return has_markov_context; }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         if (!has_markov_context) {
             return;
@@ -1877,6 +1933,7 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
+    bool needs_context_features() const override { return true; }
     void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);

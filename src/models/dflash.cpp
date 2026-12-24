@@ -714,6 +714,9 @@ static bool can_split_dflash2_topk(const llama_model & model, const ggml_tensor 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur);
+    if (!model.output && cparams.ctx_other != nullptr) {
+        llama_get_model(cparams.ctx_other)->prec_policy.apply(cur, output);
+    }
     if (!can_split_dflash2_topk(model, output)) {
         cur = gather_split_logits(*this, model, output, cur);
     }

@@ -28,6 +28,7 @@ void quantize_mmq_q8_1_cuda(
 //   ds: int4[4][4], [t][j] holds d (D4, float) or (d, sum) (DS4, half2) of the columns 2t and 2t+1 for sub-block 2j, then 2j+1.
 // The column groups of a unit are adjacent, columns beyond ne1 are zero.
 static constexpr int MMQ_FEW_NCOLS     = 8; // src1 columns per column group
+static constexpr int MMQ_FEW_MAX_NCG   = 8; // max. number of column groups (up to 64 cols for NVFP4 Q8)
 static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 values and column group
 
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.

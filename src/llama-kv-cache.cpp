@@ -878,14 +878,45 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
-        while (true) {
-            auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
 
-            if (ubatch.n_tokens == 0) {
-                break;
+        // Keep equal-length non-causal sequences together when no sequence gets split across ubatches.
+        if (n_stream > 1 && embd_all) {
+            std::vector<bool> seq_seen(LLAMA_MAX_SEQ, false);
+            bool ok = true;
+            while (true) {
+                auto ubatch = balloc.split_equal(n_ubatch, true, 0);
+                if (ubatch.n_tokens == 0) {
+                    break;
+                }
+                for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                    const llama_seq_id sid = ubatch.seq_id_unq[s];
+                    if (sid < 0 || sid >= (llama_seq_id) seq_seen.size() || seq_seen[sid]) {
+                        ok = false;
+                        break;
+                    }
+                    seq_seen[sid] = true;
+                }
+                if (!ok) {
+                    break;
+                }
+                ubatches.push_back(std::move(ubatch)); // NOLINT
             }
+            if (!ok || balloc.get_n_used() < balloc.get_n_tokens()) {
+                ubatches.clear();
+                balloc.split_reset();
+            }
+        }
 
-            ubatches.push_back(std::move(ubatch)); // NOLINT
+        if (ubatches.empty()) {
+            while (true) {
+                auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, true, 0);
+
+                if (ubatch.n_tokens == 0) {
+                    break;
+                }
+
+                ubatches.push_back(std::move(ubatch)); // NOLINT
+            }
         }
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {

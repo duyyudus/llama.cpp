@@ -373,7 +373,8 @@ static __device__ __forceinline__ void unary_gated_store4(T * dst, const int64_t
     }
 }
 
-// Vectorized gated op with direct mmq_few q8_1 output (ncg = 1, ne2 = ne3 = 1).
+// Vectorized gated op with direct mmq_few q8_1 output (ne2 = ne3 = 1).
+// ds_layout: 1 = D4, 2 = DS4, 3 = NVFP4 D4.
 template <float (*op)(float), typename T, int ds_layout>
 static __global__ void unary_gated_mmq_few_kernel(
         const T * __restrict__ x,
@@ -421,18 +422,37 @@ static __global__ void unary_gated_mmq_few_kernel(
             sum = d * warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
         }
 
+        int q_int;
+        ggml_cuda_memcpy_1<4>(&q_int, &q);
+        if constexpr (ds_layout == 3) {
+            const int lane4  = threadIdx.x & 3;
+            const int base4  = (threadIdx.x & (WARP_SIZE - 1)) & ~3;
+            const int src_lo = __shfl_sync(0xFFFFFFFF, q_int, base4 + (lane4 >> 1));
+            const int src_hi = __shfl_sync(0xFFFFFFFF, q_int, base4 + (lane4 >> 1) + 2);
+            q_int = __byte_perm(src_lo, src_hi, (lane4 & 1) ? 0x7362 : 0x5140);
+        }
+
         const int unit = (int) (i0 / QK_K);
         const int iu   = (int) (i0 % QK_K);
         const int s    = iu / QK8_1;
         const int k    = iu % QK8_1;
-        int4 * yg = vy + unit * MMQ_FEW_Q8_1_INT4;
-        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*col + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+        const int ncg  = gridDim.x / MMQ_FEW_NCOLS;
+        const int cg   = col / MMQ_FEW_NCOLS;
+        const int gcol = col % MMQ_FEW_NCOLS;
+        int4 * yg = vy + (unit * ncg + cg) * MMQ_FEW_Q8_1_INT4;
+        const int q0 = q_int;
+        const int q1 = __shfl_down_sync(0xFFFFFFFF, q_int, 4);
+        const int q2 = __shfl_down_sync(0xFFFFFFFF, q_int, 8);
+        const int q3 = __shfl_down_sync(0xFFFFFFFF, q_int, 12);
+        if ((threadIdx.x & 12) == 0) {
+            yg[(s/2)*WARP_SIZE + 4*gcol + (threadIdx.x & 3)] = make_int4(q0, q1, q2, q3);
+        }
         if (k == 0) {
-            int4 * ds = yg + 4*WARP_SIZE + 4*(col/2) + s/2;
-            if constexpr (ds_layout == 1) {
-                ((float *) ds)[2*(s % 2) + col % 2] = d;
+            int4 * ds = yg + 4*WARP_SIZE + 4*(gcol/2) + s/2;
+            if constexpr (ds_layout == 2) {
+                ((half2 *) ds)[2*(s % 2) + gcol % 2] = make_half2(d, sum);
             } else {
-                ((half2 *) ds)[2*(s % 2) + col % 2] = make_half2(d, sum);
+                ((float *) ds)[2*(s % 2) + gcol % 2] = d;
             }
         }
     }
@@ -457,12 +477,13 @@ static bool unary_gated_try_mmq_few_cuda(
 
     int  few_ds_layout = 0;
     int  few_min_ncols = 0;
+    int  few_max_ncols = 0;
     bool allow_mmvq    = false;
-    ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, allow_mmvq);
+    ggml_cuda_convert_scratch_get_hint(scratch, few_ds_layout, few_min_ncols, few_max_ncols, allow_mmvq);
 
     const int64_t nrows = dst_tensor->ne[1];
-    if ((few_ds_layout != 1 && few_ds_layout != 2) ||
-            nrows < few_min_ncols || nrows > MMQ_FEW_NCOLS || nc % QK_K != 0 ||
+    if (few_ds_layout < 1 || few_ds_layout > 3 ||
+            nrows < few_min_ncols || nrows > few_max_ncols || nc % QK_K != 0 ||
             o0 % 4 != 0 || o1 % 4 != 0 ||
             ((uintptr_t) x % (4 * sizeof(T))) != 0 ||
             ((uintptr_t) g % (4 * sizeof(T))) != 0 ||
@@ -470,20 +491,24 @@ static bool unary_gated_try_mmq_few_cuda(
         return false;
     }
 
-    const size_t nbytes = (size_t) (nc / QK_K) * MMQ_FEW_Q8_1_INT4 * sizeof(int4);
+    const int64_t ncg    = (nrows + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+    const size_t  nbytes = (size_t) (nc / QK_K) * ncg * MMQ_FEW_Q8_1_INT4 * sizeof(int4);
     if (nbytes > ggml_nbytes(scratch)) {
         return false;
     }
 
     const int64_t block_num_y = (nc + 4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4 * CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const dim3 num_blocks(MMQ_FEW_NCOLS, (unsigned) block_num_y, 1);
+    const dim3 num_blocks((unsigned) (ncg * MMQ_FEW_NCOLS), (unsigned) block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_size, 0, stream);
     if (few_ds_layout == 1) {
         ggml_cuda_kernel_launch(unary_gated_mmq_few_kernel<op, T, 1>, launch_params,
             x, g, dst, (int4 *) scratch->data, nc, (int) nrows, o0, o1);
-    } else {
+    } else if (few_ds_layout == 2) {
         ggml_cuda_kernel_launch(unary_gated_mmq_few_kernel<op, T, 2>, launch_params,
+            x, g, dst, (int4 *) scratch->data, nc, (int) nrows, o0, o1);
+    } else {
+        ggml_cuda_kernel_launch(unary_gated_mmq_few_kernel<op, T, 3>, launch_params,
             x, g, dst, (int4 *) scratch->data, nc, (int) nrows, o0, o1);
     }
     ctx.convert_scratch_set(scratch, nrows, (ggml_type) (GGML_TYPE_COUNT + few_ds_layout));
