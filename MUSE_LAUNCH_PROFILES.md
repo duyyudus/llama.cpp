@@ -5,10 +5,10 @@
 | Profile | Quant | Split | Context (streams) | 1-stream (pp / decode) | N-stream decode (all active) | VRAM |
 | --- | --- | --- | --- | --- | --- | --- |
 | [PRO 5000: NVFP4, 4 x 512k](#pro-5000-nvfp4-4-streams-x-512k-port-8081) | NVFP4 | Single | 2M (`4 x 512k`, `2 x 1M`, `8 x 256k`) | 4061 tok/s / 20.3 ms/rd (150 tok/s) | 4s: 29.6-31.1 ms/rd (401-453 steady) | 48.2 GiB |
-| [4090: Q4, 256k](#4090-q4-256k-mmproj-on-the-3090-port-8080) | Q4_K_XL | Single (mmproj on 3090) | 256k (`1 x 256k`) | 2887 tok/s / 24.47 ms/rd (131.3 tok/s) | - | 21.3 / 2.5 GiB |
-| [3090: Q4, 256k](#3090-q4-256k-mmproj-on-the-cpu-port-8082) | Q4_K_XL | Single (mmproj on CPU) | 256k (`1 x 256k`) | 1385 tok/s / 28.59 ms/rd (104.6 tok/s) | - | 21.2 GiB |
-| [4090 + 3090: Q4, 2 x 512k](#4090--3090-q4-tensor-split-2-streams-x-512k-port-8080) | Q4_K_XL | Tensor (`55,45`) | 1M (`2 x 512k`, `4 x 256k`) | 1892 tok/s / 21.36 ms/rd (141.7 tok/s) | 2s: 27.05 ms/rd (251 steady); 4s: 37.54 ms/rd (320 steady) | 20.1 / 19.8 GiB |
-| [PRO 5000 + 4090: Q4, 2 x 512k / 4 x 512k](#pro-5000--4090-q4-tensor-split-2-streams-x-512k-port-8081) | Q4_K_XL | Tensor (`58,42`) | 1M-2M (`2 x 512k`, `4 x 256k`, `4 x 512k`) | 3298 tok/s / 16.02 ms/rd (183.6 tok/s) | 2s: 19.09 ms/rd (359 steady); 4s: 24.68 ms/rd (504-534 steady) | 23.0 / 17.0 GiB (1M); 28.7 / 22.7 GiB (2M) |
+| [4090: IQ4_XS, 256k](#4090-iq4_xs-256k-mmproj-on-the-3090-port-8080) | IQ4_XS | Single (mmproj on 3090) | 256k (`1 x 256k`) | 2887 tok/s / 24.47 ms/rd (131.3 tok/s) | - | 21.3 / 2.5 GiB |
+| [3090: IQ4_XS, 256k](#3090-iq4_xs-256k-mmproj-on-the-cpu-port-8082) | IQ4_XS | Single (mmproj on CPU) | 256k (`1 x 256k`) | 1385 tok/s / 28.59 ms/rd (104.6 tok/s) | - | 21.2 GiB |
+| [4090 + 3090: IQ4_XS, 2 x 512k](#4090--3090-iq4_xs-tensor-split-2-streams-x-512k-port-8080) | IQ4_XS | Tensor (`55,45`) | 1M (`2 x 512k`, `4 x 256k`) | 1892 tok/s / 21.36 ms/rd (141.7 tok/s) | 2s: 27.05 ms/rd (251 steady); 4s: 37.54 ms/rd (320 steady) | 20.1 / 19.8 GiB |
+| [PRO 5000 + 4090: IQ4_XS, 2 x 512k / 4 x 512k](#pro-5000--4090-iq4_xs-tensor-split-2-streams-x-512k-port-8081) | IQ4_XS | Tensor (`58,42`) | 1M-2M (`2 x 512k`, `4 x 256k`, `4 x 512k`) | 3298 tok/s / 16.02 ms/rd (183.6 tok/s) | 2s: 19.09 ms/rd (359 steady); 4s: 24.68 ms/rd (504-534 steady) | 23.0 / 17.0 GiB (1M); 28.7 / 22.7 GiB (2M) |
 | [4090 + 3090: Q6, layer 128k](#4090--3090-q6-layer-split-128k-port-8080) | Q6_K_XL | Layer (`38,15`) | 128k (up to 512k) | 3070 tok/s / 39.7 ms/rd (75.0 tok/s) | - | 18.5 / 16.1 GB |
 | [3090 + 4090: Q6, layer 128k coding](#3090--4090-q6-layer-split-128k-for-coding-port-8080) | Q6_K_XL | Layer (`18,35`, rev) | 128k (`1 x 128k`) | 3302 tok/s / 39.8 ms/rd (77.5 tok/s) | - | 11.3 (3090) / 22.4 GiB (4090) |
 | [4090 + 3090: Q6, tensor 128k](#4090--3090-q6-tensor-split-128k-port-8080) | Q6_K_XL | Tensor (`55,45`) | 128k (`1 x 128k`) | 1876 tok/s / 28.0 ms/rd | - | 18.5 / 17.7 GiB |
@@ -28,6 +28,8 @@ Notes and benchmark sections:
 - [Long-prompt set with 1, 2 and 4 streams](#long-prompt-set-with-1-2-and-4-streams)
 
 Measured 2026-12-20 on branch `opt/muse-glimmer-1.5-multi-cuda` (3c6cba0a6). Prefill speeds are for a 28k prompt unless stated otherwise.
+
+The four `IQ4_XS` launch profiles were switched from `UD-Q4_K_XL` (14,960 MiB) to `UD-IQ4_XS` (14,953 MiB). Their listed speed and VRAM figures below were measured on `UD-Q4_K_XL` and have not been re-measured on `UD-IQ4_XS` yet.
 
 Benchmark rule from 2026-12-21: every test uses a prompt of more than 25k tokens at the default `xhigh` reasoning effort. Short and low-effort prompts do not show real work speed, so their results were removed. The three single-stream Q6 profiles on the 4090 + 3090 were measured again with a long-prompt set (see the comparison after the reversed profile). The other decode speeds in the profile headers predate this rule and need a new measurement before you compare profiles.
 
@@ -104,13 +106,13 @@ Measured 2026-12-24 on the PRO 5000 (300 W limit, CUDA 13.3) against commit `7b1
 | 8 x 256k (`-ub 512`, no ngram, 512 tok) | 7b1434673 (Q4 FFN) | 69.64 ms/rd | 2.58-3.98 | ~360 / 293.0 tok/s | - | 46.2 GiB |
 | 8 x 256k (`-ub 512`, no ngram, 512 tok) | Patched (full Q8) | 52.61 ms/rd | 2.70-4.37 | 484.6 / 413.4 tok/s | - | 46.2 GiB |
 
-## 4090: Q4, 256k, mmproj on the 3090 (port 8080)
+## 4090: IQ4_XS, 256k, mmproj on the 3090 (port 8080)
 
-Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 2887 tok/s prefill, 24.47 ms/rd (131.3 tok/s, 3.23 tok/rd; improved from 24.88 ms/rd / 129.1 tok/s before the Q4 `mmq-few` grouping patch). Uses 21.3 GiB (`21,827 MiB`) on the 4090 and 2.5 GiB (`2,531 MiB`) on the 3090.
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off, measured on `UD-Q4_K_XL`): 2887 tok/s prefill, 24.47 ms/rd (131.3 tok/s, 3.23 tok/rd; improved from 24.88 ms/rd / 129.1 tok/s before the Q4 `mmq-few` grouping patch). Uses 21.3 GiB (`21,827 MiB`) on the 4090 and 2.5 GiB (`2,531 MiB`) on the 3090.
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
-  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  -m $M/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
   --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA1 \
   -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all -devd CUDA0 \
@@ -119,13 +121,13 @@ CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8080 $EXTRA
 ```
 
-## 3090: Q4, 256k, mmproj on the CPU (port 8082)
+## 3090: IQ4_XS, 256k, mmproj on the CPU (port 8082)
 
-Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 1385 tok/s prefill, 28.59 ms/rd (104.6 tok/s, 3.03 tok/rd; improved from 29.51 ms/rd / 101.3 tok/s before the Q4 `mmq-few` grouping patch). Uses 21.2 GiB (`21,677 MiB`). Do not run it together with the 4090 line above, which needs 2.5 GiB of the 3090: give the 4090 this same line with `CUDA_VISIBLE_DEVICES=1` and port 8080 instead.
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off, measured on `UD-Q4_K_XL`): 1385 tok/s prefill, 28.59 ms/rd (104.6 tok/s, 3.03 tok/rd; improved from 29.51 ms/rd / 101.3 tok/s before the Q4 `mmq-few` grouping patch). Uses 21.2 GiB (`21,677 MiB`). Do not run it together with the 4090 line above, which needs 2.5 GiB of the 3090: give the 4090 this same line with `CUDA_VISIBLE_DEVICES=1` and port 8080 instead.
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 ./build/bin/llama-server \
-  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  -m $M/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
   --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf --no-mmproj-offload \
   -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
@@ -134,13 +136,13 @@ CUDA_VISIBLE_DEVICES=2 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8082 $EXTRA
 ```
 
-## 4090 + 3090: Q4, tensor split, 2 streams x 512k (port 8080)
+## 4090 + 3090: IQ4_XS, tensor split, 2 streams x 512k (port 8080)
 
-Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 1892 tok/s prefill and 21.36 ms/rd (141.7 tok/s, 3.04 tok/rd) with one stream; 27.05 ms/rd (251.1 tok/s steady / 241.0 tok/s effective, 123-134 tok/s per stream) and 48.15 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 1888 tok/s prefill / 21.58 ms/rd (152.4 tok/s) and 2-stream runs at 27.80 ms/rd (244.9 tok/s steady / 235.9 tok/s effective, 49.70 s cold wall). Peak VRAM is 20.1 GiB (`20,555 MiB`) on the 4090 and 19.8 GiB (`20,283 MiB`) on the 3090 (~4 GiB free on each GPU).
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off, measured on `UD-Q4_K_XL`): 1892 tok/s prefill and 21.36 ms/rd (141.7 tok/s, 3.04 tok/rd) with one stream; 27.05 ms/rd (251.1 tok/s steady / 241.0 tok/s effective, 123-134 tok/s per stream) and 48.15 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 1888 tok/s prefill / 21.58 ms/rd (152.4 tok/s) and 2-stream runs at 27.80 ms/rd (244.9 tok/s steady / 235.9 tok/s effective, 49.70 s cold wall). Peak VRAM is 20.1 GiB (`20,555 MiB`) on the 4090 and 19.8 GiB (`20,283 MiB`) on the 3090 (~4 GiB free on each GPU).
 
 ```bash
 CUDA_VISIBLE_DEVICES=1,2 ./build/bin/llama-server \
-  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  -m $M/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
   --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA1 \
   -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
@@ -158,7 +160,7 @@ Placing `--mmproj` on `CUDA1` (3090) balances VRAM against the 4090's 55% weight
 
 ### Q4 engine and kernel optimization (before vs after)
 
-Measured 2026-12-24 against commit `25f4f3ab6` on 4090 + 3090 (300 W limits, CUDA 13.3, 3090 at PCIe x4, no P2P) using the >25k 4-prompt set (`xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream). Every run had 0/0 graph reallocs. Changes: grouped `Q4_K` `mmq-few` projections (`ncg = 1..4`) and `ncg = 2` (16-row) grouping across `Q4_K`/`Q6_K`/`Q8_0`/`NVFP4`, direct `DS4` scratch fusion up to 32 rows, an Ampere+ shared-`y` `cp.async` `Q4_K` `ncg = 4` kernel (`32` rows), multi-stream distributed GPU batched top-k for `-sm tensor`, and clearing stale scratch metadata on `allreduce.cu` chunk sub-tensors.
+Measured 2026-12-24 on `UD-Q4_K_XL` against commit `25f4f3ab6` on 4090 + 3090 (300 W limits, CUDA 13.3, 3090 at PCIe x4, no P2P) using the >25k 4-prompt set (`xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream). Every run had 0/0 graph reallocs. Changes: grouped `Q4_K` `mmq-few` projections (`ncg = 1..4`) and `ncg = 2` (16-row) grouping across `Q4_K`/`Q6_K`/`Q8_0`/`NVFP4`, direct `DS4` scratch fusion up to 32 rows, an Ampere+ shared-`y` `cp.async` `Q4_K` `ncg = 4` kernel (`32` rows), multi-stream distributed GPU batched top-k for `-sm tensor`, and clearing stale scratch metadata on `allreduce.cu` chunk sub-tensors.
 
 | Profile | Build | 1-stream / combined (pp / ms/rd / tg) | N-act decode, ms/rd | N-act steady / eff decode | Cold wall | Peak VRAM (4090 / 3090) |
 | --- | --- | --- | ---: | --- | ---: | --- |
@@ -180,7 +182,7 @@ Verification: `test-backend-ops` (`MUL_MAT`, `GROUP`, `FUSE`, `RMS_NORM`, `GLU`)
 
 ### Dual-24GB Q4 tensor split tuning and 2 x 500k benchmark
 
-Pre-patch tuning sweep measured 2026-12-24 on commit `07b7d6201` (4090 + 3090 at 300 W limits, 3090 at PCIe x4, no P2P) using the >25k prompts (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA1`.
+Pre-patch tuning sweep measured 2026-12-24 on `UD-Q4_K_XL`, commit `07b7d6201` (4090 + 3090 at 300 W limits, 3090 at PCIe x4, no P2P) using the >25k prompts (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA1`.
 
 | Config (`-c 1048576`, `-sm tensor`) | 1-stream `feature` (pp / ms/rd) | N-stream cold eff pp | N-stream cold wall | N-act decode, ms/rd | N-act steady / eff decode | Peak VRAM (4090 / 3090) |
 | --- | --- | ---: | ---: | ---: | --- | --- |
@@ -203,13 +205,13 @@ Full `2 x 500k` context stress test on the full launch line above (measured on c
 - 2-stream concurrent decode at 500k depth (~1.00M active KV tokens): 47.87 ms/rd (2-active, 156.5 tok/s steady `tg_3s` / 115.9 tok/s effective; 88.8 and 63.3 tok/s per stream).
 - Peak VRAM stayed flat at 20.0 GiB on the 4090 (`20,527 MiB`) and 19.8 GiB on the 3090 (`20,257 MiB`) with 0/0 graph reallocs.
 
-## PRO 5000 + 4090: Q4, tensor split, 2 streams x 512k (port 8081)
+## PRO 5000 + 4090: IQ4_XS, tensor split, 2 streams x 512k (port 8081)
 
-Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off): 3298 tok/s prefill and 16.02 ms/rd (183.6 tok/s, 2.96 tok/rd; 206.8 tok/s on `feature`) with one stream; 19.09 ms/rd (358.5 tok/s steady / 348.6 tok/s effective, 179-186 tok/s per stream) and 30.94 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 3333 tok/s prefill / 16.12 ms/rd (201.6 tok/s) and 2-stream runs at 19.63 ms/rd (338.2 tok/s steady / 312.6 tok/s effective, 160-176 tok/s per stream, 30.97 s cold wall). Peak VRAM is 23.0 GiB (`23,565 MiB`) on the PRO 5000 and 17.0 GiB (`17,425 MiB`) on the 4090 (~6.5 GiB free on the 4090).
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off, measured on `UD-Q4_K_XL`): 3298 tok/s prefill and 16.02 ms/rd (183.6 tok/s, 2.96 tok/rd; 206.8 tok/s on `feature`) with one stream; 19.09 ms/rd (358.5 tok/s steady / 348.6 tok/s effective, 179-186 tok/s per stream) and 30.94 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 3333 tok/s prefill / 16.12 ms/rd (201.6 tok/s) and 2-stream runs at 19.63 ms/rd (338.2 tok/s steady / 312.6 tok/s effective, 160-176 tok/s per stream, 30.97 s cold wall). Peak VRAM is 23.0 GiB (`23,565 MiB`) on the PRO 5000 and 17.0 GiB (`17,425 MiB`) on the 4090 (~6.5 GiB free on the 4090).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
-  -m $M/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf \
+  -m $M/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
   --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf -mmdev CUDA0 \
   -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
   --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
@@ -228,7 +230,7 @@ Placing `--mmproj` on `CUDA0` (PRO 5000) keeps 4090 VRAM low, and leaving DFlash
 
 ### PRO 5000 + 4090 Q4 tuning and 1M/2M benchmarks
 
-Measured 2026-12-24 on commit `6a85065aa` (PRO 5000 + 4090 at 300 W limits, CUDA 13.3) using the >25k 4-prompt set (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA0`.
+Measured 2026-12-24 on `UD-Q4_K_XL`, commit `6a85065aa` (PRO 5000 + 4090 at 300 W limits, CUDA 13.3) using the >25k 4-prompt set (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA0`.
 
 | Config (`-sm tensor`) | 1-stream `feature` (pp / ms/rd) | N-stream cold eff pp | N-stream cold wall | N-act decode, ms/rd | N-act steady / eff decode | Peak VRAM (PRO 5000 / 4090) |
 | --- | --- | ---: | ---: | ---: | --- | --- |

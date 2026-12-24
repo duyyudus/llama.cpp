@@ -2214,7 +2214,7 @@ static int ggml_cuda_try_fuse_mul_mat_q_few_group(ggml_backend_cuda_context * cu
 
     const auto group_layout = [](const ggml_type type) {
         if (type == GGML_TYPE_NVFP4) { return 3; }
-        if (type == GGML_TYPE_Q4_K)  { return 2; }
+        if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) { return 2; }
         return 1;
     };
     const int first_layout = group_layout(nodes[0]->src[0]->type);
@@ -3512,7 +3512,7 @@ static bool ggml_cuda_mmq_few_scratch_consumer(const ggml_tensor * node, const i
     max_ncols = 3 * MMQ_FEW_NCOLS;
     switch (src0->type) {
         case GGML_TYPE_Q3_K:   ds_layout = 1; min_ncols = 3; return true;
-        case GGML_TYPE_Q5_K:   ds_layout = 2; min_ncols = 3; return true;
+        case GGML_TYPE_Q5_K:   ds_layout = 2; min_ncols = 3; max_ncols = 4 * MMQ_FEW_NCOLS; return true;
         case GGML_TYPE_MXFP4:
             if (blackwell_mma_available(cc) &&
                     ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(node, 1)) &&
@@ -3538,7 +3538,7 @@ static bool ggml_cuda_mmq_few_scratch_consumer(const ggml_tensor * node, const i
         case GGML_TYPE_IQ4_NL: ds_layout = 1; min_ncols = 4; return true;
         case GGML_TYPE_Q6_K:   ds_layout = 1; min_ncols = 4; return true;
         case GGML_TYPE_Q8_0:   ds_layout = 1; min_ncols = 5; max_ncols = 4 * MMQ_FEW_NCOLS; return true;
-        case GGML_TYPE_IQ3_S:  ds_layout = 1; min_ncols = 5; return true;
+        case GGML_TYPE_IQ3_S:  ds_layout = 1; min_ncols = 5; max_ncols = 4 * MMQ_FEW_NCOLS; return true;
         case GGML_TYPE_IQ4_XS: ds_layout = 1; min_ncols = 6; return true;
         default:               return false;
     }

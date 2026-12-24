@@ -4823,6 +4823,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_NVFP4), 2048, 8, true));
     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_NVFP4), 2048, 8, false, true));
     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_NVFP4, GGML_TYPE_Q8_0, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4 }, 2048, 8));
+    // few-row MMQ groups for Q5_K and IQ3_S (ncg = 1..4), mixed DS4 (Q5_K + Q4_K) and D4 (Q6_K + IQ3_S) groups, and strided views
+    for (int64_t n : { 8, 16, 24, 32 }) {
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q5_K),  2048, n));
+        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_IQ3_S), 2048, n));
+        test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K },  2048, n));
+        test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_S }, 2048, n));
+    }
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q5_K),  2304, 32, false, true));
+    test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_IQ3_S), 2304, 32, false, true));
     // no graph_optimize here: an F16 weight in between leaves no group, a last MUL_MAT on another src1 stays out, n > 8 leaves the mat-vec path
     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, 1024, 1));
     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(2, GGML_TYPE_Q8_0), 1024, 1, true));

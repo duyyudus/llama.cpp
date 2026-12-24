@@ -1750,6 +1750,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 512, 1, 512, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 576, 0, 64*ggml_row_size(GGML_TYPE_Q4_0, 512)));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 256, 4096, {1, 1}, {1, 1}));
 
+    // few-row MMQ ncg = 4 smem_y for Q5_K and IQ3_S: small/medium/large m, odd nunits, partial n, BF16 dst
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S}) {
+        for (int64_t m : {70, 5120, 12800}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 32, 2048, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 70, 25, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_compute_type(GGML_TYPE_BF16, type_a, GGML_TYPE_BF16, 256, 32, 2048));
+    }
+
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 64, 256, {1,  1}, {1, 1}));
     }
