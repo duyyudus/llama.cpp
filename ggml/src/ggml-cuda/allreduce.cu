@@ -1114,10 +1114,14 @@ static bool ggml_cuda_ar_mul_mat_allreduce_pass(
             ggml_tensor * src1 = dst->src[1];
 
             ggml_tensor src1_sub = *src1;
-            src1_sub.ne[1] = t_cnt;
-            src1_sub.nb[2] = (size_t) t_cnt * src1_sub.nb[1];
-            src1_sub.nb[3] = src1_sub.nb[2];
-            src1_sub.data  = static_cast<char *>(src1->data) + (size_t) t_abs * src1->nb[1];
+            src1_sub.op        = GGML_OP_NONE;
+            src1_sub.view_src  = nullptr;
+            src1_sub.view_offs = 0;
+            src1_sub.extra     = nullptr;
+            src1_sub.ne[1]     = t_cnt;
+            src1_sub.nb[2]     = (size_t) t_cnt * src1_sub.nb[1];
+            src1_sub.nb[3]     = src1_sub.nb[2];
+            src1_sub.data      = static_cast<char *>(src1->data) + (size_t) t_abs * src1->nb[1];
 
             ggml_tensor dst_sub = *dst;
             dst_sub.ne[1]  = t_cnt;

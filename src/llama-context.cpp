@@ -2098,7 +2098,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         ggml_backend_dev_t dev_out_buf = (model.output != nullptr && model.output->buffer != nullptr)
             ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(model.output->buffer))
             : nullptr;
-        if (k_only > 0 && cparams.n_seq_max == 1 && seq_id == 0 &&
+        if (k_only > 0 && seq_id >= 0 &&
                 dev_out_buf != nullptr && ggml_backend_dev_type(dev_out_buf) == GGML_BACKEND_DEVICE_TYPE_META &&
                 model.output->ne[1] == (int64_t) model.vocab.n_tokens() &&
                 model.dev_output() != nullptr &&
@@ -2944,7 +2944,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_sched_t cur_sched = sched_active ? sched_active : sched.get();
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        const auto has_backend_sampling_outputs = [&]() {
+            const auto any_non_null = [](const std::vector<ggml_tensor *> & ts) {
+                return std::any_of(ts.begin(), ts.end(), [](const ggml_tensor * t) { return t != nullptr; });
+            };
+            return any_non_null(res->t_sampled) || any_non_null(res->t_sampled_logits) || any_non_null(res->t_sampled_probs);
+        };
+        if (logits.data && t_logits && n_outputs > 0 && (needs_raw_logits(ubatch, sampling.samplers) || !has_backend_sampling_outputs())) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(cur_sched, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);

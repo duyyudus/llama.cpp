@@ -5011,55 +5011,57 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // Batch all output rows in one top-k pass when every active sequence uses the same top-k prefix.
-    if (!samplers.empty() && single_seq_outputs &&
-            ggml_is_contiguous(res->t_logits) && ggml_nrows(res->t_logits) == n_rows) {
-        int32_t k = 0;
-        bool all_same_top_k = true;
-        if (n_rows == 0) {
-            for (const auto & [seq_id, sampler] : samplers) {
-                const int32_t ks = llama_sampler_backend_top_k(sampler);
-                if (ks <= 0 || (k > 0 && ks != k)) {
-                    all_same_top_k = false;
-                    break;
-                }
-                k = ks;
-            }
-        } else {
-            for (const auto & [seq_id, rows] : sampling_rows) {
-                const auto it = samplers.find(seq_id);
-                if (it == samplers.end()) {
-                    all_same_top_k = false;
-                    break;
-                }
-                const int32_t ks = llama_sampler_backend_top_k(it->second);
-                if (ks <= 0 || (k > 0 && ks != k)) {
-                    all_same_top_k = false;
-                    break;
-                }
-                k = ks;
-            }
-        }
-        if (all_same_top_k && k > 0) {
-            auto * logits = res->t_logits;
-            int32_t k_graph = k;
-            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
-                    model.dev_output() != nullptr &&
-                    ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_META) {
-                k_graph = k * (int32_t) ggml_backend_meta_dev_n_simple_devs(model.dev_output());
-            }
-            auto * ids    = ggml_top_k(ctx0, logits, k_graph);
-            auto * rows   = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_rows);
-            auto * values = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, ids), k_graph, n_rows);
-            ggml_build_forward_expand(gf, values);
+    // Batch all output rows in one top-k pass when every configured sampler is a top-k prefix.
+    const bool is_meta = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+            model.dev_output() != nullptr &&
+            ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_META;
 
-            res->t_sampling_all = { ids, values };
-            if (n_rows > 0) {
-                res->t_candidates     = { ids };
-                res->t_sampled_logits = { values };
-            }
-            return;
+    int32_t k_all = 0;
+    bool all_samplers_top_k = !samplers.empty();
+    for (const auto & [seq_id, sampler] : samplers) {
+        const int32_t ks = llama_sampler_backend_top_k(sampler);
+        if (ks <= 0) {
+            all_samplers_top_k = false;
+            break;
         }
+        k_all = std::max(k_all, ks);
+    }
+
+    if (all_samplers_top_k && k_all > 0 && single_seq_outputs &&
+            ggml_is_contiguous(res->t_logits) && ggml_nrows(res->t_logits) == n_rows) {
+        int32_t k_active = 0;
+        bool all_rows_in_samplers = true;
+        for (const auto & [seq_id, rows] : sampling_rows) {
+            const auto it = samplers.find(seq_id);
+            if (it == samplers.end()) {
+                all_rows_in_samplers = false;
+                continue;
+            }
+            k_active = std::max(k_active, llama_sampler_backend_top_k(it->second));
+        }
+
+        const int32_t k = (n_rows == 0 || k_active <= 0) ? k_all : k_active;
+        auto * logits = res->t_logits;
+        int32_t k_graph = k;
+        if (is_meta) {
+            k_graph = k * (int32_t) ggml_backend_meta_dev_n_simple_devs(model.dev_output());
+        }
+        auto * ids    = ggml_top_k(ctx0, logits, k_graph);
+        auto * rows   = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_rows);
+        auto * values = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, rows, ids), k_graph, n_rows);
+        ggml_build_forward_expand(gf, values);
+
+        res->t_sampling_all = { ids, values };
+        // Only expose top-k candidates when every output row has a top-k sampler; mixed batches fall back to raw logits.
+        if (n_rows > 0 && all_rows_in_samplers) {
+            res->t_candidates     = { ids };
+            res->t_sampled_logits = { values };
+        }
+        return;
+    }
+
+    if (is_meta) {
+        return;
     }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all

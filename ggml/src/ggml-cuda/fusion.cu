@@ -2212,11 +2212,16 @@ static int ggml_cuda_try_fuse_mul_mat_q_few_group(ggml_backend_cuda_context * cu
         return 0;
     }
 
-    const bool first_nvfp4 = nodes[0]->src[0]->type == GGML_TYPE_NVFP4;
+    const auto group_layout = [](const ggml_type type) {
+        if (type == GGML_TYPE_NVFP4) { return 3; }
+        if (type == GGML_TYPE_Q4_K)  { return 2; }
+        return 1;
+    };
+    const int first_layout = group_layout(nodes[0]->src[0]->type);
     const auto groupable = [&](const ggml_tensor * node) {
         if (node->op != GGML_OP_MUL_MAT || node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
                 !ggml_cuda_mul_mat_q_few_group_candidate(node, cc) ||
-                (node->src[0]->type == GGML_TYPE_NVFP4) != first_nvfp4) {
+                group_layout(node->src[0]->type) != first_layout) {
             return false;
         }
         const ggml_tensor * src0 = node->src[0];
@@ -3529,7 +3534,7 @@ static bool ggml_cuda_mmq_few_scratch_consumer(const ggml_tensor * node, const i
             max_ncols = (prec == GGML_PREC_Q8 ? 8 : 3) * MMQ_FEW_NCOLS;
             return true;
         }
-        case GGML_TYPE_Q4_K:   ds_layout = 2; min_ncols = 4; return true;
+        case GGML_TYPE_Q4_K:   ds_layout = 2; min_ncols = 4; max_ncols = 4 * MMQ_FEW_NCOLS; return true;
         case GGML_TYPE_IQ4_NL: ds_layout = 1; min_ncols = 4; return true;
         case GGML_TYPE_Q6_K:   ds_layout = 1; min_ncols = 4; return true;
         case GGML_TYPE_Q8_0:   ds_layout = 1; min_ncols = 5; max_ncols = 4 * MMQ_FEW_NCOLS; return true;
