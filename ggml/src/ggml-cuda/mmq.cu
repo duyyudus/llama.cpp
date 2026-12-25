@@ -44,12 +44,24 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q4_K:
+            if (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8) {
+                mul_mat_q_case<GGML_TYPE_Q4_K, GGML_CUDA_MMQ_PREC_MXFP8>(ctx, args, stream);
+                break;
+            }
             mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q5_K:
+            if (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8) {
+                mul_mat_q_case<GGML_TYPE_Q5_K, GGML_CUDA_MMQ_PREC_MXFP8>(ctx, args, stream);
+                break;
+            }
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q6_K:
+            if (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8) {
+                mul_mat_q_case<GGML_TYPE_Q6_K, GGML_CUDA_MMQ_PREC_MXFP8>(ctx, args, stream);
+                break;
+            }
             mul_mat_q_case<GGML_TYPE_Q6_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------
@@ -69,6 +81,10 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_IQ3_XXS, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ3_S:
+            if (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8) {
+                mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_CUDA_MMQ_PREC_MXFP8>(ctx, args, stream);
+                break;
+            }
             mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_XS:
@@ -114,8 +130,11 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     if (env_cpp == "q8") {
         return GGML_PREC_Q8;
     }
+    if (env_cpp == "fp8" || env_cpp == "mxfp8") {
+        return GGML_CUDA_MMQ_PREC_MXFP8;
+    }
     if (env_cpp != "auto") {
-        GGML_LOG_WARN("%s: Unknown value for GGML_CUDA_MMQ_PREC: '%s'. Available: 'q4', 'q8', 'auto'.\n", __func__, env_cpp.c_str());
+        GGML_LOG_WARN("%s: Unknown value for GGML_CUDA_MMQ_PREC: '%s'. Available: 'q4', 'q8', 'fp8', 'auto'.\n", __func__, env_cpp.c_str());
     }
     return GGML_PREC_UNDEFINED;
 }
@@ -128,21 +147,27 @@ static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
 
 bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
-    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
+    return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4 || prec == GGML_CUDA_MMQ_PREC_MXFP8;
 }
 
-// src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-// default to the native W4A4 instructions on Blackwell.
+// src1 is quantized to Q8_1 unless Blackwell block-scaled FP4 or MXFP8 applies.
 ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
     const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
 
     // Q4 only for the FP4 types on Blackwell
     const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
-    if (prec == GGML_PREC_Q8 || !can_use_q4) {
-        return GGML_PREC_Q8;
+    if (can_use_q4) {
+        return prec == GGML_PREC_Q8 ? GGML_PREC_Q8 : GGML_PREC_Q4;
     }
-    return GGML_PREC_Q4;
+
+    // MXFP8 for supported K-quants / IQ3_S on Blackwell unless Q8 is explicitly requested
+    const bool can_use_mxfp8 = ggml_cuda_mmq_mxfp8_type_supported(type) && blackwell_mma_available(cc);
+    if (can_use_mxfp8 && prec != GGML_PREC_Q8) {
+        return GGML_CUDA_MMQ_PREC_MXFP8;
+    }
+
+    return GGML_PREC_Q8;
 }
 
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
@@ -254,6 +279,7 @@ void ggml_cuda_mul_mat_q(
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc);
 
     const bool use_native_fp4 = prec_src1 == GGML_PREC_Q4;
+    const bool use_mxfp8      = prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8;
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
@@ -304,6 +330,9 @@ void ggml_cuda_mul_mat_q(
                 quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
+            } else if (use_mxfp8) {
+                quantize_mmq_mxfp8_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded,
+                                        ne11, ne12, ne13, stream);
             } else {
                 quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
@@ -381,6 +410,14 @@ void ggml_cuda_mul_mat_q(
             } else {
                 quantize_mmq_fp4_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13,
                                         ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+            }
+        } else if (use_mxfp8) {
+            if (dedup_bcast) {
+                quantize_scatter_mmq_mxfp8_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), ne10,
+                                        /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
+            } else {
+                quantize_mmq_mxfp8_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), ne10, s11, s12, s13,
+                                       ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
             }
         } else if (dedup_bcast) {
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,

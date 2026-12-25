@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
 
@@ -158,15 +159,35 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_TQ2_0:   return ggml_cuda_mmq_load_tiles_tq2_0<type, J, fallback>;
         case GGML_TYPE_Q2_K:    return ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>;
         case GGML_TYPE_Q3_K:    return ggml_cuda_mmq_load_tiles_q3_K<type, J, fallback>;
-        case GGML_TYPE_Q4_K:    return ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, has_fusion>;
-        case GGML_TYPE_Q5_K:    return ggml_cuda_mmq_load_tiles_q5_K<type, J, fallback, has_fusion>;
-        case GGML_TYPE_Q6_K:    return ggml_cuda_mmq_load_tiles_q6_K<type, J, fallback, has_fusion>;
+        case GGML_TYPE_Q4_K:
+            if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8) {
+                return ggml_cuda_mmq_load_tiles_q4_K_mxfp8<type, J, fallback, has_fusion>;
+            } else {
+                return ggml_cuda_mmq_load_tiles_q4_K<type, J, fallback, has_fusion>;
+            }
+        case GGML_TYPE_Q5_K:
+            if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8) {
+                return ggml_cuda_mmq_load_tiles_q5_K_mxfp8<type, J, fallback, has_fusion>;
+            } else {
+                return ggml_cuda_mmq_load_tiles_q5_K<type, J, fallback, has_fusion>;
+            }
+        case GGML_TYPE_Q6_K:
+            if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8) {
+                return ggml_cuda_mmq_load_tiles_q6_K_mxfp8<type, J, fallback, has_fusion>;
+            } else {
+                return ggml_cuda_mmq_load_tiles_q6_K<type, J, fallback, has_fusion>;
+            }
         case GGML_TYPE_IQ1_S:   return ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>;
         case GGML_TYPE_IQ2_XXS: return ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>;
         case GGML_TYPE_IQ2_XS:  return ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>;
         case GGML_TYPE_IQ2_S:   return ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>;
         case GGML_TYPE_IQ3_XXS: return ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>;
-        case GGML_TYPE_IQ3_S:   return ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>;
+        case GGML_TYPE_IQ3_S:
+            if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8) {
+                return ggml_cuda_mmq_load_tiles_iq3_s_mxfp8<type, J, fallback, has_fusion>;
+            } else {
+                return ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback, has_fusion>;
+            }
         case GGML_TYPE_IQ4_XS:  return ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback, has_fusion>;
         case GGML_TYPE_IQ4_NL:  return ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>;
         case GGML_TYPE_MXFP4:
@@ -203,6 +224,8 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
         return ggml_cuda_mmq_vec_dot_q6_K_q8_1<type, J, fallback>;
     } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_FP4) {
         return ggml_cuda_mmq_vec_dot_fp4_fp4<type, J, fallback>;
+    } else if constexpr (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8) {
+        return ggml_cuda_mmq_vec_dot_mxfp8<type, J, fallback>;
     } else {
         return nullptr;
     }
@@ -246,8 +269,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
-    int * tile_y = data_mul_mat_q + J;
-    int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    constexpr bool double_buf_y = ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8;
+    constexpr int  tile_y_stride = GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
+    int * tile_y   = data_mul_mat_q + J;
+    int * tile_y_1 = tile_y + tile_y_stride;
+    int * tile_x   = tile_y + (double_buf_y ? 2 : 1) * tile_y_stride;
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
     // FP4 tile stores 8 blocks. src1 above Q4 uses the generic
@@ -265,39 +291,85 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
-    for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
-        {
-            const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+#ifdef CP_ASYNC_AVAILABLE
+    if constexpr (double_buf_y) {
+        constexpr int n_int4 = (J * MMQ_TILE_Y_K) / 4;
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+        const unsigned int tile_y_0_s = ggml_cuda_cvta_generic_to_shared(tile_y);
+        const unsigned int tile_y_1_s = ggml_cuda_cvta_generic_to_shared(tile_y_1);
 
-                tile_y[l] = by0[l];
+        auto prefetch_tile_y = [&](const unsigned int dst_s, const int * __restrict__ src_y) {
+#pragma unroll
+            for (int l0 = 0; l0 < n_int4; l0 += nwarps * warp_size) {
+                const int idx = l0 + tid;
+                if (idx < n_int4) {
+                    cp_async_cg_16<128>(dst_s + idx * 16, src_y + idx * 4);
+                }
             }
+        };
+
+        if (kb0_start < kb0_stop) {
+            prefetch_tile_y(tile_y_0_s, y + ncols_y * (kb0_start * qk / ne_block) * sz);
+            cp_async_commit_group();
         }
 
-        __syncthreads();
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            prefetch_tile_y(tile_y_1_s, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
+            cp_async_commit_group();
+            cp_async_wait_group<1>();
+            __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+            vec_dot(tile_x, tile_y, sum, 0);
 
-        __syncthreads();
+            cp_async_wait_group<0>();
+            __syncthreads();
 
-        {
-            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
+            if (kb0 + blocks_per_iter < kb0_stop) {
+                prefetch_tile_y(tile_y_0_s, y + ncols_y * (((kb0 + blocks_per_iter) * qk / ne_block) * sz));
+                cp_async_commit_group();
             }
+
+            vec_dot(tile_x, tile_y_1, sum, MMQ_TILE_NE_K);
+            __syncthreads();
         }
+    } else
+#endif // CP_ASYNC_AVAILABLE
+    {
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+            {
+                const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-        __syncthreads();
+                    tile_y[l] = by0[l];
+                }
+            }
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+            __syncthreads();
 
-        __syncthreads();
+            vec_dot(tile_x, tile_y, sum, 0);
+
+            __syncthreads();
+
+            {
+                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+
+                    tile_y[l] = by0[l];
+                }
+            }
+
+            __syncthreads();
+
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+            __syncthreads();
+        }
     }
 
     if (fixup) {
@@ -382,10 +454,11 @@ static __global__ void mul_mat_q(
     constexpr bool jiwz_available = false;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
 
-    // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
+    // Skip unused template specializations for faster compilation (the host only uses 4-bit/MXFP8 src1 on Blackwell
     // and the JIWZ order on GB10):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
-            (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
+            (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8 && !native_fp4_available) ||
+            (has_fusion && (!fusion_available || ((prec_src1 == GGML_PREC_Q4 || prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8) && !native_fp4_available))) ||
             (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
         NO_DEVICE_CODE;
         return;

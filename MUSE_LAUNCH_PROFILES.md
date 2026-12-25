@@ -5,10 +5,11 @@
 | Profile | Quant | Split | Context (streams) | 1-stream (pp / decode) | N-stream decode (all active) | VRAM |
 | --- | --- | --- | --- | --- | --- | --- |
 | [PRO 5000: NVFP4, 4 x 512k](#pro-5000-nvfp4-4-streams-x-512k-port-8081) | NVFP4 | Single | 2M (`4 x 512k`, `2 x 1M`, `8 x 256k`) | 4061 tok/s / 20.3 ms/rd (150 tok/s) | 4s: 29.6-31.1 ms/rd (401-453 steady) | 48.2 GiB |
+| [PRO 5000: IQ4_XS, 4 x 512k](#pro-5000-iq4_xs-4-streams-x-512k-port-8081) | IQ4_XS | Single | 2M (`4 x 512k`, `2 x 1M`, `8 x 256k`) | 3029 tok/s / 20.4 ms/rd (140-152 tok/s) | 4s: 28.0-28.3 ms/rd (417-439 steady) | 47.0 GiB |
 | [4090: IQ4_XS, 256k](#4090-iq4_xs-256k-mmproj-on-the-3090-port-8080) | IQ4_XS | Single (mmproj on 3090) | 256k (`1 x 256k`) | 2887 tok/s / 24.47 ms/rd (131.3 tok/s) | - | 21.3 / 2.5 GiB |
 | [3090: IQ4_XS, 256k](#3090-iq4_xs-256k-mmproj-on-the-cpu-port-8082) | IQ4_XS | Single (mmproj on CPU) | 256k (`1 x 256k`) | 1385 tok/s / 28.59 ms/rd (104.6 tok/s) | - | 21.2 GiB |
 | [4090 + 3090: IQ4_XS, 2 x 512k](#4090--3090-iq4_xs-tensor-split-2-streams-x-512k-port-8080) | IQ4_XS | Tensor (`55,45`) | 1M (`2 x 512k`, `4 x 256k`) | 1892 tok/s / 21.36 ms/rd (141.7 tok/s) | 2s: 27.05 ms/rd (251 steady); 4s: 37.54 ms/rd (320 steady) | 20.1 / 19.8 GiB |
-| [PRO 5000 + 4090: IQ4_XS, 2 x 512k / 4 x 512k](#pro-5000--4090-iq4_xs-tensor-split-2-streams-x-512k-port-8081) | IQ4_XS | Tensor (`58,42`) | 1M-2M (`2 x 512k`, `4 x 256k`, `4 x 512k`) | 3298 tok/s / 16.02 ms/rd (183.6 tok/s) | 2s: 19.09 ms/rd (359 steady); 4s: 24.68 ms/rd (504-534 steady) | 23.0 / 17.0 GiB (1M); 28.7 / 22.7 GiB (2M) |
+| [PRO 5000 + 4090: IQ4_XS, 2 x 512k / 4 x 512k](#pro-5000--4090-iq4_xs-tensor-split-2-streams-x-512k-port-8081) | IQ4_XS | Tensor (`58,42`) | 1M-2M (`2 x 512k`, `4 x 256k`, `4 x 512k`) | 3654 tok/s / 16.48 ms/rd (178-183 tok/s) | 2s: 19.6 ms/rd (335-345 steady); 4s: 26.0-26.3 ms/rd (442-477 steady) | 23.0 / 17.1 GiB (1M); 28.7 / 22.7 GiB (2M) |
 | [4090 + 3090: Q6, layer 128k](#4090--3090-q6-layer-split-128k-port-8080) | Q6_K_XL | Layer (`38,15`) | 128k (up to 512k) | 3070 tok/s / 39.7 ms/rd (75.0 tok/s) | - | 18.5 / 16.1 GB |
 | [3090 + 4090: Q6, layer 128k coding](#3090--4090-q6-layer-split-128k-for-coding-port-8080) | Q6_K_XL | Layer (`18,35`, rev) | 128k (`1 x 128k`) | 3302 tok/s / 39.8 ms/rd (77.5 tok/s) | - | 11.3 (3090) / 22.4 GiB (4090) |
 | [4090 + 3090: Q6, tensor 128k](#4090--3090-q6-tensor-split-128k-port-8080) | Q6_K_XL | Tensor (`55,45`) | 128k (`1 x 128k`) | 1876 tok/s / 28.0 ms/rd | - | 18.5 / 17.7 GiB |
@@ -19,6 +20,7 @@
 Notes and benchmark sections:
 - [Extra args for prompt cache reuse](#extra-args-for-prompt-cache-reuse)
 - [PRO 5000 NVFP4 engine and kernel optimization](#pro-5000-nvfp4-engine-and-kernel-optimization)
+- [PRO 5000 IQ4_XS benchmarks](#pro-5000-iq4_xs-benchmarks)
 - [Q4 engine and kernel optimization (before vs after)](#q4-engine-and-kernel-optimization-before-vs-after)
 - [Dual-24GB Q4 tensor split tuning and 2 x 500k benchmark](#dual-24gb-q4-tensor-split-tuning-and-2-x-500k-benchmark)
 - [PRO 5000 + 4090 Q4 tuning and 1M/2M benchmarks](#pro-5000--4090-q4-tuning-and-1m2m-benchmarks)
@@ -29,7 +31,7 @@ Notes and benchmark sections:
 
 Measured 2026-12-20 on branch `opt/muse-glimmer-1.5-multi-cuda` (3c6cba0a6). Prefill speeds are for a 28k prompt unless stated otherwise.
 
-The four `IQ4_XS` launch profiles were switched from `UD-Q4_K_XL` (14,960 MiB) to `UD-IQ4_XS` (14,953 MiB). Their listed speed and VRAM figures below were measured on `UD-Q4_K_XL` and have not been re-measured on `UD-IQ4_XS` yet.
+The three `IQ4_XS` launch profiles below that list `UD-Q4_K_XL` measurements (`4090`, `3090`, and `4090 + 3090`) were switched from `UD-Q4_K_XL` (14,960 MiB) to `UD-IQ4_XS` (14,953 MiB) and have not been re-measured on `UD-IQ4_XS` yet.
 
 Benchmark rule from 2026-12-21: every test uses a prompt of more than 25k tokens at the default `xhigh` reasoning effort. Short and low-effort prompts do not show real work speed, so their results were removed. The three single-stream Q6 profiles on the 4090 + 3090 were measured again with a long-prompt set (see the comparison after the reversed profile). The other decode speeds in the profile headers predate this rule and need a new measurement before you compare profiles.
 
@@ -105,6 +107,55 @@ Measured 2026-12-24 on the PRO 5000 (300 W limit, CUDA 13.3) against commit `7b1
 | 4 x 256k (`-ub 512`, no ngram) | Patched (full Q8) | 29.38 ms/rd | 2.96-4.19 | 483.7 / 380.4 tok/s | 48.81 s | 32.3 GiB |
 | 8 x 256k (`-ub 512`, no ngram, 512 tok) | 7b1434673 (Q4 FFN) | 69.64 ms/rd | 2.58-3.98 | ~360 / 293.0 tok/s | - | 46.2 GiB |
 | 8 x 256k (`-ub 512`, no ngram, 512 tok) | Patched (full Q8) | 52.61 ms/rd | 2.70-4.37 | 484.6 / 413.4 tok/s | - | 46.2 GiB |
+
+## PRO 5000: IQ4_XS, 4 streams x 512k (port 8081)
+
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, Blackwell MXFP8 prefill + Q8_1 verification): 3029 tok/s prefill and 20.4 ms/rd (140.4 tok/s; 20.3 ms/rd / 151.6 tok/s under Q8_1 prefill) with one stream; 28.0 ms/rd (363 tok/s post-prefill effective, 417 tok/s steady 4-active without `ngram-mod`) or 28.3 ms/rd (381 tok/s post-prefill effective, 439 tok/s steady 4-active with the full launch line below) with four streams. Uses 47.0 GiB (`48,141 MiB`) with `-ub 512`.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ./build/bin/llama-server \
+  -m $M/Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf \
+  --mmproj $M/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  -md $M/dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --spec-type draft-dflash,ngram-mod --spec-draft-n-max 7 --spec-draft-sampling probabilistic -ngld all \
+  --spec-ngram-mod-n-max 23 --spec-ngram-mod-n-min 16 \
+  -sm none -ngl all -ub 512 -fa on -fit off \
+  -c 2097152 -np 4 --jinja \
+  --host 127.0.0.1 --port 8081 $EXTRA
+```
+
+On Blackwell (`sm_120a`), wide prefill (`n_outputs < n_tokens`) for `Q4_K`, `Q5_K`, `Q6_K`, and `IQ3_S` uses block-scaled `MXFP8` (`mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`, `e4m3 x e4m3` + `ue8m0` scales) with `cp.async` double-buffered `tile_y` and fused `IQ3_S` FFN gate+up; decode and verification (`n_outputs == n_tokens`) stay on `Q8_1` (`GGML_CUDA_MMQ_PREC=q8` forces `Q8_1` for prefill too). That raises `UD-IQ4_XS` 28k prefill by +21-23% (`2510 -> 3029 tok/s` 1-stream, `2334 -> 2851 tok/s` 4-stream full launch, cutting 4-stream cold wall from `68.81 s` to `59.64 s`; `llama-bench` `pp1024` rises from `2946` to `3697 tok/s` at `-ub 1024`, and `UD-Q6_K_XL` `pp1024` rises from `2727` to `3222 tok/s`). Compared to NVFP4 on the PRO 5000, `UD-IQ4_XS` matches or beats decode round time at 1 to 8 streams (`20.4` vs `20.3 ms/rd` at 1 stream, `23.1` vs `24.1 ms/rd` at 2 streams, `28.0-28.3` vs `29.7-31.1 ms/rd` at 4 streams, `50.6` vs `52.6 ms/rd` at 8 streams) and uses ~1.2 GiB less VRAM, while NVFP4 prefills ~1.35x faster (`4061` vs `2988 tok/s` warm). Optional tuned flag: add `-b 4096 -ub 1024` for +6.3% faster 4-stream cold prefill (`3019` vs `2839 tok/s`, +1.2 GiB VRAM, same 28.0 ms/rd decode).
+
+`-c` is the total, each stream gets `-c / -np` (measured 2026-12-25 on the 4-prompt >25k set, `xhigh`, temp 1.0, `ngram-mod` off, `-ub 512`, Blackwell MXFP8 prefill + Q8_1 verification; add ~2.2 GiB for `--mmproj`):
+
+- 8 x 256k: `-c 2097152 -np 8` (45.1 GiB without mmproj, 50.6 ms/rd, 323 tok/s post-prefill effective / 502 tok/s steady 8-active, 2760 tok/s cold pp, 89.6 s cold wall)
+- 4 x 256k: `-c 1048576 -np 4` (31.6 GiB without mmproj, 28.0 ms/rd, 363 tok/s post-prefill effective / 418 tok/s steady 4-active, 2844 tok/s cold pp, 60.9 s cold wall)
+- 2 x 1M: `-c 2097152 -np 2` (45.0 GiB without mmproj, 23.1 ms/rd, 281 tok/s post-prefill effective / 296 tok/s steady 2-active, 2887 tok/s cold pp, 34.6 s cold wall; full launch with `--mmproj` + `ngram-mod` + `$EXTRA`: 47.2 GiB, 23.5 ms/rd, 282 tok/s post-prefill effective / 289 tok/s steady, 2884 tok/s cold pp, 34.6 s cold wall)
+- 1 x 1M: `-c 1048576 -np 1` (31.9 GiB without mmproj, 20.4 ms/rd, 140.4 tok/s decode, 3029 tok/s combined / 2988 tok/s warm / 3174 tok/s first-prompt prefill)
+
+### PRO 5000 IQ4_XS benchmarks
+
+Measured 2026-12-25 on the PRO 5000 (300 W limit, CUDA 13.3, Blackwell MXFP8 prefill + Q8_1 verification; Q8_1 baseline measured on commit `2734cc93d`) using the four >25k prompts (25,370 to 31,446 tokens; `2 x 1M` uses `feature` + `bugs`; `8 x 256k` runs all four prompts with seeds 42 and 7), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream (`512` for `8 x 256k`). Every run had 0/0 graph reallocs. Post-prefill effective decode is tokens generated after the last slot finishes prefill divided by the remaining decode wall time; steady decode is the rate while all N streams decode together.
+
+| Profile | Prefill path | Round time (all active) | Tok/rd (range) | Steady / post-pp eff decode | Cold eff pp | Cold wall | VRAM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 x 1M (`-ub 512`, no ngram) | Q8_1 (`2734cc93d`) | 20.32 ms/rd | 3.08 (2.78-3.61) | 151.6 tok/s | 2510 tok/s | - | 31.9 GiB |
+| 1 x 1M (`-ub 512`, no ngram) | MXFP8 | 20.44 ms/rd | 2.87 (2.47-3.32) | 140.4 tok/s | 3029 tok/s | - | 31.9 GiB |
+| 2 x 1M (`-ub 512`, no ngram) | Q8_1 (`2734cc93d`) | 23.01 ms/rd | 3.45-3.53 | 299.1 / 290.4 tok/s | 2374 tok/s | 38.54 s | 45.0 GiB |
+| 2 x 1M (`-ub 512`, no ngram) | MXFP8 | 23.07 ms/rd | 3.34-3.50 | 295.5 / 281.3 tok/s | 2887 tok/s | 34.55 s | 45.0 GiB |
+| 2 x 1M (full launch + mmproj + ngram + `$EXTRA`, `-ub 512`) | MXFP8 | 23.54 ms/rd | 3.43-3.45 | 289.3 / 282.4 tok/s | 2884 tok/s | 34.56 s | 47.2 GiB |
+| 4 x 512k (`-ub 512`, no ngram) | Q8_1 (`2734cc93d`) | 27.92 ms/rd | 2.83-3.42 | 437.1 / 414.9 tok/s | 2324 tok/s | 67.17 s | 44.8 GiB |
+| 4 x 512k (`-ub 512`, no ngram) | MXFP8 | 27.99 ms/rd | 2.62-3.20 | 417.4 / 362.5 tok/s | 2839 tok/s | 61.00 s | 44.8 GiB |
+| 4 x 512k (`-b 4096 -ub 1024`, no ngram) | MXFP8 | 28.04 ms/rd | 2.38-3.61 | 437.9 / 357.7 tok/s | 3019 tok/s | 59.35 s | 46.0 GiB |
+| 4 x 512k (full launch + mmproj + ngram + `$EXTRA`, `-ub 512`) | Q8_1 (`2734cc93d`) | 27.93 ms/rd | 2.51-3.41 | 427.6 / 374.6 tok/s | 2334 tok/s | 68.81 s | 47.0 GiB |
+| 4 x 512k (full launch + mmproj + ngram + `$EXTRA`, `-ub 512`) | MXFP8 | 28.26 ms/rd | 2.60-3.78 | 438.7 / 381.4 tok/s | 2851 tok/s | 59.64 s | 47.0 GiB |
+| 4 x 256k (`-ub 512`, no ngram) | MXFP8 | 27.97 ms/rd | 2.62-3.20 | 417.6 / 362.5 tok/s | 2844 tok/s | 60.93 s | 31.6 GiB |
+| 8 x 256k (`-ub 512`, no ngram, 512 tok) | Q8_1 (`2734cc93d`) | 50.73 ms/rd | 2.71-4.12 | 449.8 / 369.9 tok/s | 2273 tok/s | 105.76 s | 45.1 GiB |
+| 8 x 256k (`-ub 512`, no ngram, 512 tok) | MXFP8 | 50.63 ms/rd | 2.48-3.96 | 502.4 / 322.7 tok/s | 2760 tok/s | 89.59 s | 45.1 GiB |
+
+4-prompt single-stream breakdown on `1 x 1M` (`-ub 512`, `ngram-mod` off, seed 42, 2048 out, MXFP8 prefill): `review` 3174 tok/s pp / 20.19 ms/rd (122.3 tok/s, 2.47 tok/rd), `feature` 3021 tok/s pp / 20.52 ms/rd (161.9 tok/s, 3.32 tok/rd), `bugs` 2985 tok/s pp / 20.54 ms/rd (135.4 tok/s, 2.78 tok/rd), `tests` 2954 tok/s pp / 20.56 ms/rd (148.3 tok/s, 3.05 tok/rd); combined 3029 tok/s pp, 140.4 tok/s decode, 2.87 tok/rd, 20.44 ms/rd mean.
+
+Verification: `test-backend-ops` (`MUL_MAT`, `q4_K`/`q5_K`/`q6_K`/`iq3_s`) passed `407/407` on PRO 5000 (`GGML_CUDA_MMQ_PREC=q8`) and `407/407` on RTX 4090 (`sm_89`); `MXFP8` `MUL_MAT` NMSE vs CPU F32 is `0.0010-0.0012` across all four types (`m=4096, n=512, k=14336`: `Q4_K` `159 -> 212.5 TFLOPS`, `Q5_K` `153 -> 200.7 TFLOPS`, `Q6_K` `121 -> 176.3 TFLOPS`, `IQ3_S` `158 -> 192.2 TFLOPS`). KLD on `src/llama-kv-cache.cpp` (`-c 512 -b 512 -ub 512 -fa on`, 32 chunks, `UD-IQ4_XS`, `GGML_CUDA_MMQ_PREC=fp8` vs `q8` baseline PPL `2.3092`): mean KLD `0.0117`, median KLD `0.00046`, same top-1 `97.29%`.
 
 ## 4090: IQ4_XS, 256k, mmproj on the 3090 (port 8080)
 
@@ -207,7 +258,7 @@ Full `2 x 500k` context stress test on the full launch line above (measured on c
 
 ## PRO 5000 + 4090: IQ4_XS, tensor split, 2 streams x 512k (port 8081)
 
-Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `ngram-mod` off, measured on `UD-Q4_K_XL`): 3298 tok/s prefill and 16.02 ms/rd (183.6 tok/s, 2.96 tok/rd; 206.8 tok/s on `feature`) with one stream; 19.09 ms/rd (358.5 tok/s steady / 348.6 tok/s effective, 179-186 tok/s per stream) and 30.94 s cold wall with two streams (`feature` + `bugs`). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 1-stream `feature` runs at 3333 tok/s prefill / 16.12 ms/rd (201.6 tok/s) and 2-stream runs at 19.63 ms/rd (338.2 tok/s steady / 312.6 tok/s effective, 160-176 tok/s per stream, 30.97 s cold wall). Peak VRAM is 23.0 GiB (`23,565 MiB`) on the PRO 5000 and 17.0 GiB (`17,425 MiB`) on the 4090 (~6.5 GiB free on the 4090).
+Long-prompt set (>25k tokens, `xhigh`, temp 1.0, F16 KV, `UD-IQ4_XS`, MXFP8 prefill on PRO 5000 + Q8_1 on 4090, Q8_1 verification on both): 3654 tok/s prefill (+8.1% vs 3381 tok/s under Q8_1 prefill on both GPUs) and 16.48 ms/rd (178.2 tok/s, 2.94 tok/rd; 16.46 ms/rd / 183.0 tok/s under Q8_1 prefill) with one stream; 19.58 ms/rd (344.6 tok/s steady / 333.5 tok/s post-prefill effective, 3623 tok/s cold eff prefill, 28.39 s cold wall) with two streams (`feature` + `bugs`, `ngram-mod` off). With the full launch line below (`ngram-mod` 23/16 + `$EXTRA`), 2-stream runs at 3623 tok/s cold eff prefill, 19.56 ms/rd (335.2 tok/s steady / 298.8 tok/s post-prefill effective, 29.81 s cold wall). Peak VRAM is 23.0 GiB (`23,563 MiB`) on the PRO 5000 and 17.1 GiB (`17,455 MiB`) on the 4090 (~6.5 GiB free on the 4090).
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
@@ -221,16 +272,37 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/bin/llama-server \
   --host 127.0.0.1 --port 8081 $EXTRA
 ```
 
-Placing `--mmproj` on `CUDA0` (PRO 5000) keeps 4090 VRAM low, and leaving DFlash2 tensor-split (no `-devd`) beats `-devd CUDA0` at both 1 and 2 streams. Optional variants:
+In tensor-split mode, `CUDA0` (PRO 5000, `sm_120a`) automatically uses block-scaled `MXFP8` during wide prefill (`n_outputs < n_tokens`) while `CUDA1` (4090, `sm_89`) stays on `Q8_1`, and both GPUs stay on `Q8_1` during decode and verification (`GGML_CUDA_MMQ_PREC=q8` forces `Q8_1` prefill on both). Placing `--mmproj` on `CUDA0` (PRO 5000) keeps 4090 VRAM low, and leaving DFlash2 tensor-split (no `-devd`) beats `-devd CUDA0` at both 1 and 2 streams. Optional variants:
 
-- `4 x 256k` (`-c 1048576 -np 4`): 22.7 / 16.7 GiB peak (`23,249 / 17,089 MiB`), 3278 tok/s cold eff prefill, 24.69 ms/rd (503.6 tok/s steady / 403.7 tok/s effective, 106-135 tok/s per stream), 52.80 s cold wall across all four >25k prompts (`ngram-mod` off); full launch with `ngram-mod` 23/16 + `$EXTRA`: 26.21 ms/rd (480.2 tok/s steady / 376.0 tok/s effective, 99-137 tok/s per stream), 52.73 s cold wall.
-- `4 x 512k` (`-c 2097152 -np 4 --spec-draft-n-ubatch 64`): fits with the same `-ts 58,42 -ub 1024` split and tensor-split draft at 28.7 / 22.7 GiB peak (`29,357 / 23,231 MiB`, ~880 MiB free on 4090), 3302 tok/s cold eff prefill, 24.68 ms/rd (534.2 tok/s steady / 413.2 tok/s effective), 52.95 s cold wall (`ngram-mod` off); full launch (`ngram-mod` 23/16 + `$EXTRA`): 25.40 ms/rd (477.6 tok/s steady / 392.2 tok/s effective), 51.92 s cold wall, 28.7 / 22.7 GiB peak. For extra 4090 headroom at `4 x 512k`, add `-devd CUDA0` (29.6 / 21.4 GiB peak, ~2.2 GiB free on 4090, 24.93 ms/rd) or use `-ub 512` (28.3 / 22.3 GiB peak, 24.67 ms/rd).
-- Faster prefill (`-ts 55,45`): 3527 tok/s 1-stream prefill (29.55 s 2-stream cold wall), ~0.5-1.5 ms/rd slower decode (`16.54 / 19.77 / 26.24 ms/rd` at 1/2/4 streams), 22.3 / 17.8 GiB peak.
-- Lower VRAM (`-ub 512`): 21.7 / 15.7 GiB peak at 1M, ~8% slower prefill (3113 tok/s), same decode round time (16.09 / 18.93 ms/rd).
+- `4 x 256k` (`-c 1048576 -np 4`): 22.7 / 16.7 GiB peak (`23,253 / 17,115 MiB`), 3593 tok/s cold eff prefill, 26.30 ms/rd (460.4 tok/s steady / 394.7 tok/s post-prefill effective), 51.22 s cold wall across all four >25k prompts (`ngram-mod` off); full launch with `ngram-mod` 23/16 + `$EXTRA`: 3596 tok/s cold eff prefill, 26.20 ms/rd (476.6 tok/s steady / 413.6 tok/s post-prefill effective), 50.60 s cold wall.
+- `4 x 512k` (`-c 2097152 -np 4 --spec-draft-n-ubatch 64`): fits with the same `-ts 58,42 -ub 1024` split and tensor-split draft at 28.7 / 22.7 GiB peak (`29,359 / 23,257 MiB`, ~850 MiB free on 4090), 3518 tok/s cold eff prefill, 26.25 ms/rd (442.0 tok/s steady / 363.5 tok/s post-prefill effective), 53.62 s cold wall (`ngram-mod` off); full launch (`ngram-mod` 23/16 + `$EXTRA`): 3525 tok/s cold eff prefill, 26.03 ms/rd (466.9 tok/s steady / 404.5 tok/s post-prefill effective), 51.67 s cold wall, 28.7 / 22.7 GiB peak (`29,353 / 23,253 MiB`). For extra 4090 headroom at `4 x 512k`, add `-devd CUDA0` or use `-ub 512` (see historical `UD-Q4_K_XL` sweep below).
+- Faster prefill (`-ts 55,45`): `llama-bench` `pp1024` rises from `4220` to `4326 tok/s` (+2.5%, vs `3886 tok/s` on `Q8_1`), at ~0.5-1.5 ms/rd slower decode and +0.8 GiB on the 4090.
+- Lower VRAM (`-ub 512`): ~1.3 GiB lower VRAM per GPU at 1M, ~8% slower prefill, same decode round time (measured on `UD-Q4_K_XL`).
 
 ### PRO 5000 + 4090 Q4 tuning and 1M/2M benchmarks
 
-Measured 2026-12-24 on `UD-Q4_K_XL`, commit `6a85065aa` (PRO 5000 + 4090 at 300 W limits, CUDA 13.3) using the >25k 4-prompt set (`feature` for 1-stream, `feature` + `bugs` for 2-stream, all four prompts for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs and `--mmproj ... -mmdev CUDA0`.
+Measured 2026-12-25 on `UD-IQ4_XS` (PRO 5000 + 4090 at 300 W limits, CUDA 13.3, `-sm tensor -ts 58,42 -b 8192 -ub 1024`, `--mmproj ... -mmdev CUDA0`) using the >25k 4-prompt set (all four prompts sequentially for 1-stream, `feature` + `bugs` for 2-stream, all four concurrently for 4-stream), `xhigh`, temp 1.0, top_p 0.95, top_k 64, F16 KV, seed 42, 2048 output tokens per stream. Every run had 0/0 graph reallocs.
+
+| Config (`UD-IQ4_XS`, `-sm tensor -ts 58,42`) | Prefill path (PRO 5000 / 4090) | Round time (all active) | Tok/rd (range) | Steady / post-pp eff decode | Cold eff pp | Cold wall | Peak VRAM (PRO 5000 / 4090) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `2 x 512k` 1-stream (4-prompt seq, no ngram) | Q8_1 / Q8_1 | 16.46 ms/rd | 3.01 (2.63-3.60) | 183.0 tok/s | 3381 tok/s | - | 23.0 / 17.0 GiB |
+| `2 x 512k` 1-stream (4-prompt seq, no ngram) | MXFP8 / Q8_1 | 16.48 ms/rd | 2.94 (2.49-3.33) | 178.2 tok/s | 3654 tok/s | - | 23.0 / 17.1 GiB |
+| `2 x 512k` 2-stream (no ngram) | MXFP8 / Q8_1 | 19.58 ms/rd | 3.31-3.52 | 344.6 / 333.5 tok/s | 3623 tok/s | 28.39 s | 23.0 / 17.0 GiB |
+| `2 x 512k` 2-stream full launch (ngram + `$EXTRA`) | MXFP8 / Q8_1 | 19.56 ms/rd | 2.93-3.56 | 335.2 / 298.8 tok/s | 3623 tok/s | 29.81 s | 23.0 / 17.1 GiB |
+| `4 x 256k` 4-stream (no ngram) | MXFP8 / Q8_1 | 26.30 ms/rd | 2.51-3.30 | 460.4 / 394.7 tok/s | 3593 tok/s | 51.22 s | 22.7 / 16.7 GiB |
+| `4 x 256k` 4-stream full launch (ngram + `$EXTRA`) | MXFP8 / Q8_1 | 26.20 ms/rd | 2.51-3.44 | 476.6 / 413.6 tok/s | 3596 tok/s | 50.60 s | 22.7 / 16.7 GiB |
+| `4 x 512k` 4-stream (`--spec-draft-n-ubatch 64`, no ngram) | MXFP8 / Q8_1 | 26.25 ms/rd | 2.46-3.26 | 442.0 / 363.5 tok/s | 3518 tok/s | 53.62 s | 28.7 / 22.7 GiB |
+| `4 x 512k` 4-stream full launch (`--spec-draft-n-ubatch 64` + ngram + `$EXTRA`) | MXFP8 / Q8_1 | 26.03 ms/rd | 2.48-3.50 | 466.9 / 404.5 tok/s | 3525 tok/s | 51.67 s | 28.7 / 22.7 GiB |
+
+4-prompt single-stream breakdown on `UD-IQ4_XS` (`2 x 512k`, `-ts 58,42 -ub 1024`, `ngram-mod` off, seed 42, 2048 out):
+- `MXFP8 / Q8_1`: `review` 3657 tok/s pp / 16.41 ms/rd (151.6 tok/s, 2.49 tok/rd), `feature` 3656 tok/s pp / 16.61 ms/rd (200.6 tok/s, 3.33 tok/rd), `bugs` 3656 tok/s pp / 16.41 ms/rd (186.3 tok/s, 3.06 tok/rd), `tests` 3647 tok/s pp / 16.54 ms/rd (182.0 tok/s, 3.01 tok/rd); combined 3654 tok/s pp, 178.2 tok/s decode, 2.94 tok/rd, 16.48 ms/rd mean.
+- `Q8_1 / Q8_1`: `review` 3433 tok/s pp / 16.43 ms/rd (160.3 tok/s, 2.63 tok/rd), `feature` 3397 tok/s pp / 16.50 ms/rd (218.2 tok/s, 3.60 tok/rd), `bugs` 3367 tok/s pp / 16.50 ms/rd (176.0 tok/s, 2.90 tok/rd), `tests` 3330 tok/s pp / 16.42 ms/rd (186.9 tok/s, 3.07 tok/rd); combined 3381 tok/s pp, 183.0 tok/s decode, 3.01 tok/rd, 16.46 ms/rd mean.
+
+`llama-bench` TP `-ts` sweep (`pp1024`, `-b 8192 -ub 1024`, `UD-IQ4_XS`): `Q8_1 / Q8_1` (`-ts 58,42`) `3886 tok/s`; `MXFP8 / Q8_1`: `-ts 55,45` `4326 tok/s` (+11.3%), `-ts 58,42` `4220 tok/s` (+8.6%), `-ts 60,40` `4239 tok/s` (+9.1%), `-ts 62,38` `4233 tok/s` (+8.9%).
+
+Logit parity (`llama-perplexity`, `src/llama-kv-cache.cpp`, 32 chunks, `-c 512 -b 512 -ub 512 -fa on`, `UD-IQ4_XS`, `-sm tensor -ts 58,42` MXFP8/Q8_1 vs single-GPU PRO 5000 Q8_1 baseline PPL 2.3092): Mean KLD `0.00744`, Median KLD `0.000289`, 95% KLD `0.0365`, RMS delta-p `3.26%`, Same top-1 `97.62%` (tighter than single-GPU PRO 5000 MXFP8 at `0.0117` mean KLD / `97.29%` top-1 because the 4090 half runs in `Q8_1`).
+
+Historical split/batch/draft-placement sweep measured 2026-12-24 on `UD-Q4_K_XL`, commit `6a85065aa` (same hardware and prompt set; `UD-IQ4_XS` decode round time is ~0.4-1.5 ms/rd slower than `UD-Q4_K_XL` due to `Q5_K` attention weights, while `MXFP8` raises `UD-IQ4_XS` 1-stream prefill +10.8% above `UD-Q4_K_XL`):
 
 | Config (`-sm tensor`) | 1-stream `feature` (pp / ms/rd) | N-stream cold eff pp | N-stream cold wall | N-act decode, ms/rd | N-act steady / eff decode | Peak VRAM (PRO 5000 / 4090) |
 | --- | --- | ---: | ---: | ---: | --- | --- |

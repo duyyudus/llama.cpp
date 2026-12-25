@@ -997,3 +997,65 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// Block-scaled MXFP8 (E4M3 x E4M3 + UE8M0) MMA kernel on Blackwell.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_mxfp8(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+
+    typedef tile<16, 8, int>   tile_A;
+    typedef tile<8,  8, int>   tile_B;
+    typedef tile<16, 8, float> tile_C;
+
+    constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int ntx           = rows_per_warp / tile_C::I;
+    constexpr int nfrags        = MMQ_TILE_NE_K / tile_A::J;
+
+    y += (threadIdx.y % ntx) * (tile_C::J * MMQ_TILE_Y_K);
+
+    const int *      x_qs = (const int *) x;
+    const uint32_t * x_sc = (const uint32_t *) (x_qs + 2 * MMQ_TILE_NE_K);
+    const int *      y_qs = (const int *) y + 4;
+    const uint32_t * y_sc = (const uint32_t *) y;
+
+    const int tidx_A = threadIdx.x / 4 + (threadIdx.x % 2) * 8;
+    const int tidx_B = threadIdx.x / 4;
+    const int i0     = (threadIdx.y / ntx) * rows_per_warp;
+
+    // frag-outer eliminates back-to-back C accumulator RAW hazards and cuts A/B register pressure.
+#pragma unroll
+    for (int frag = 0; frag < nfrags; ++frag) {
+        const int k0 = k00 + frag * tile_A::J;
+        tile_A   A[ntx];
+        uint32_t scaleA[ntx];
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            load_ldmatrix(A[n], x_qs + (i0 + n * tile_A::I) * sram_stride + k0, sram_stride);
+            scaleA[n] = x_sc[(i0 + n * tile_A::I + tidx_A) * sram_stride + k0 / tile_A::J];
+        }
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+            tile_B B;
+#ifdef BLACKWELL_MMA_AVAILABLE
+            {
+                const int * bs = y_qs + (j0 + (threadIdx.x % 8)) * MMQ_TILE_Y_K + frag * tile_B::J + ((threadIdx.x >> 3) & 1) * 4;
+                const unsigned int bs_s = __cvta_generic_to_shared(bs);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared::cta.b16 {%0, %1}, [%2];"
+                    : "=r"(B.x[0]), "=r"(B.x[1])
+                    : "r"(bs_s));
+            }
+#else
+            load_generic(B, y_qs + j0 * MMQ_TILE_Y_K + frag * tile_B::J, MMQ_TILE_Y_K);
+#endif // BLACKWELL_MMA_AVAILABLE
+            const uint32_t scaleB = y_sc[(j0 + tidx_B) * MMQ_TILE_Y_K + frag];
+
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+                tile_C & C = *reinterpret_cast<tile_C *>(sum + (j0 / tile_C::J + n) * tile_C::ne);
+                mma_block_scaled_mxfp8(C, A[n], B, scaleA[n], scaleB);
+            }
+        }
+    }
+}
+

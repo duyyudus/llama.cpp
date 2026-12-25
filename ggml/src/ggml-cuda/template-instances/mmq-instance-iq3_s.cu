@@ -3,3 +3,5 @@
 #include "../mmq.cuh"
 
 DECL_MMQ_CASE(GGML_TYPE_IQ3_S);
+
+DECL_MMQ_CASE_MXFP8(GGML_TYPE_IQ3_S);

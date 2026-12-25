@@ -32,8 +32,16 @@ enum ggml_cuda_mmq_sram_layout {
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K,
     GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K,
     GGML_CUDA_MMQ_SRAM_LAYOUT_FP4,   // MXFP4 and NVFP4 on Blackwell.
+    GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8, // Block-scaled E4M3 + UE8M0 on Blackwell.
     GGML_CUDA_MMQ_SRAM_LAYOUT_NVFP4, // Generic NVFP4
 };
+
+// Internal MMQ src1 precision tag for Blackwell MXFP8 prefill.
+static constexpr ggml_prec GGML_CUDA_MMQ_PREC_MXFP8 = (ggml_prec) 35;
+
+static constexpr __host__ __device__ bool ggml_cuda_mmq_mxfp8_type_supported(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S;
+}
 
 static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride_base(ggml_cuda_mmq_sram_layout sram_layout) {
     switch (sram_layout) {
@@ -50,6 +58,8 @@ static constexpr __host__ __device__ int ggml_cuda_mmq_get_sram_stride_base(ggml
         case GGML_CUDA_MMQ_SRAM_LAYOUT_Q6_K:
             return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K/QI6_K   + MMQ_TILE_NE_K/8;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_FP4:
+            return 2*MMQ_TILE_NE_K + 8;
+        case GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8:
             return 2*MMQ_TILE_NE_K + 8;
         case GGML_CUDA_MMQ_SRAM_LAYOUT_NVFP4:
             return 2*MMQ_TILE_NE_K + MMQ_TILE_NE_K/2;
@@ -169,11 +179,11 @@ static constexpr __host__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(const gg
     }
 #endif // GGML_USE_HIP
     if (blackwell_mma_available(cc)) {
-        // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-        if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
-            return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+        if ((prec_src1 == GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) ||
+                (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8 && ggml_cuda_mmq_mxfp8_type_supported(type))) {
+            return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
         }
-        return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
+        return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
     }
     if (ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_TURING) {
         return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
@@ -206,11 +216,11 @@ static constexpr __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_config(ggml_t
 #endif // CDNA
 #else
 #ifdef BLACKWELL_MMA_AVAILABLE
-    // only src1 at Q4 uses the native FP4 config, higher precisions keep src1 at Q8_1
-    if (prec_src1 != GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) {
-        return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
+    if ((prec_src1 == GGML_PREC_Q4 && (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4)) ||
+            (prec_src1 == GGML_CUDA_MMQ_PREC_MXFP8 && ggml_cuda_mmq_mxfp8_type_supported(type))) {
+        return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
     }
-    return ggml_cuda_mmq_get_config_blackwell(type, J, fallback);
+    return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
 #elif defined(TURING_MMA_AVAILABLE)
     return ggml_cuda_mmq_get_config_ampere(type, J, fallback);
 #elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
@@ -325,10 +335,11 @@ struct mmq_args {
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
-    const size_t nbs_ids = config.J*sizeof(int);
-    const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
-    const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t nbs_ids  = config.J*sizeof(int);
+    const size_t nbs_x    = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
+    const size_t nbs_y    = config.J * (sizeof(block_q8_1_mmq));
+    const size_t n_tile_y = config.sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8 ? 2 : 1;
+    return nbs_ids + nbs_x + n_tile_y * GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
 template <ggml_type type, ggml_prec prec_src1>
@@ -340,6 +351,10 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 // FP4 variant: uses native FP4 MMA instead of keeping src1 at Q8_1.
 #define DECL_MMQ_CASE_W4A4(type)                                                   \
     template void mul_mat_q_case<type, GGML_PREC_Q4>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
+
+// MXFP8 variant: dequantizes weights and quantizes src1 to E4M3 + UE8M0 on Blackwell.
+#define DECL_MMQ_CASE_MXFP8(type)                                                  \
+    template void mul_mat_q_case<type, GGML_CUDA_MMQ_PREC_MXFP8>(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream)
 
 extern DECL_MMQ_CASE(GGML_TYPE_Q1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_0);
@@ -370,3 +385,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
+extern DECL_MMQ_CASE_MXFP8(GGML_TYPE_Q4_K);
+extern DECL_MMQ_CASE_MXFP8(GGML_TYPE_Q5_K);
+extern DECL_MMQ_CASE_MXFP8(GGML_TYPE_Q6_K);
+extern DECL_MMQ_CASE_MXFP8(GGML_TYPE_IQ3_S);

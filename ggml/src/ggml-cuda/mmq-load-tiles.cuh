@@ -1342,10 +1342,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s(
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
-    GGML_UNUSED(x_gate);
-
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -1366,7 +1364,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_iq3_s * bxi = (const block_iq3_s *) x + kbx0 + i*stride;
+        const block_iq3_s * bxi = ggml_cuda_mmq_x_row<block_iq3_s, has_fusion>(x, x_gate, kbx0, i, stride);
 
         const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
         const uint8_t * qs        = (const uint8_t *) &qs_packed;
@@ -1855,4 +1853,275 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i*sram_stride + ksx + (staggered ? (i/8)%4 : 0)] = bxi->d;
     }
+}
+
+#if defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+static __device__ __forceinline__ float mmq_mxfp8_scale_inv(const float amax, uint32_t & e) {
+    if (!(amax > 0.0f)) {
+        e = 127;
+        return 0.0f;
+    }
+    const float t = amax * (1.0f / 448.0f);
+    int ei = (int) ((__float_as_uint(t) + 0x007FFFFFu) >> 23);
+    ei = ei < 1 ? 1 : (ei > 253 ? 253 : ei);
+    e = (uint32_t) ei;
+    return __uint_as_float((uint32_t) (254 - ei) << 23);
+}
+
+static __device__ __forceinline__ uint32_t mmq_mxfp8_u8x4_to_e4m3x4(
+        const uint32_t q4, const half2 d_s_h2, const half2 m_s_h2, const half2 bias_h2) {
+    // 0x6400 | u8 is exact FP16 (1024.0 + u8) for any u8 in 0..255.
+    const uint32_t r01 = __byte_perm(q4, 0x00006464u, 0x4140u);
+    const uint32_t r23 = __byte_perm(q4, 0x00006464u, 0x4342u);
+    const half2 h01 = __hfma2(__hsub2(*reinterpret_cast<const half2 *>(&r01), bias_h2), d_s_h2, m_s_h2);
+    const half2 h23 = __hfma2(__hsub2(*reinterpret_cast<const half2 *>(&r23), bias_h2), d_s_h2, m_s_h2);
+    const __nv_fp8x2_storage_t e01 = __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw *>(&h01), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t e23 = __nv_cvt_halfraw2_to_fp8x2(*reinterpret_cast<const __half2_raw *>(&h23), __NV_SATFINITE, __NV_E4M3);
+    return (uint32_t) e01 | ((uint32_t) e23 << 16);
+}
+#endif // defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K_mxfp8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+#if defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int threads_per_row = 8; // 1 thread per 32-element sub-block
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    uint32_t * x_qs = (uint32_t *) x_tile;
+    uint32_t * x_sc = x_qs + 2 * MMQ_TILE_NE_K;
+
+    const int sb          = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
+    const int c           = sb >> 1;
+    const int sh4         = (sb & 1) << 2;
+    const int ksc         = sb >> 2;
+    const int sh8         = (sb & 3) << 3;
+    const half2 c1024     = __float2half2_rn(1024.0f);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + row_in_warp;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q4_K * bxi = ggml_cuda_mmq_x_row<block_q4_K, has_fusion>(x, x_gate, kbx0, i, stride);
+        const int * scales = (const int *) bxi->scales;
+        const int sc = (unpack_scales_q45_K(scales, ksc + 0) >> sh8) & 0xFF;
+        const int mn = (unpack_scales_q45_K(scales, ksc + 2) >> sh8) & 0xFF;
+        const float2 dm = __half22float2(bxi->dm);
+        const float d_sub = dm.x * (float) sc;
+        const float m_sub = dm.y * (float) mn;
+
+        const float amax = fmaxf(fabsf(m_sub), fabsf(15.0f * d_sub - m_sub));
+        uint32_t e;
+        const float inv_s = mmq_mxfp8_scale_inv(amax, e);
+        const half2 d_s_h2 = __float2half2_rn( d_sub * inv_s);
+        const half2 m_s_h2 = __float2half2_rn(-m_sub * inv_s);
+
+        uint32_t out[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t q4 = (get_int_b4(bxi->qs, 8 * c + k) >> sh4) & 0x0F0F0F0Fu;
+            out[k] = mmq_mxfp8_u8x4_to_e4m3x4(q4, d_s_h2, m_s_h2, c1024);
+        }
+
+        uint32_t * dst_row = x_qs + i * sram_stride + 8 * sb;
+        *(uint4 *) (dst_row + 0) = make_uint4(out[0], out[1], out[2], out[3]);
+        *(uint4 *) (dst_row + 4) = make_uint4(out[4], out[5], out[6], out[7]);
+        x_sc[i * sram_stride + sb] = e;
+    }
+#else
+    GGML_UNUSED_VARS(x, x_gate, x_tile, kbx0, i_max, stride);
+#endif // defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+}
+
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q5_K_mxfp8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+#if defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int threads_per_row = 8;
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    uint32_t * x_qs = (uint32_t *) x_tile;
+    uint32_t * x_sc = x_qs + 2 * MMQ_TILE_NE_K;
+
+    const int sb          = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
+    const int c           = sb >> 1;
+    const int sh4         = (sb & 1) << 2;
+    const int ksc         = sb >> 2;
+    const int sh8         = (sb & 3) << 3;
+    const half2 c1024     = __float2half2_rn(1024.0f);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + row_in_warp;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q5_K * bxi = ggml_cuda_mmq_x_row<block_q5_K, has_fusion>(x, x_gate, kbx0, i, stride);
+        const int * scales = (const int *) bxi->scales;
+        const int sc = (unpack_scales_q45_K(scales, ksc + 0) >> sh8) & 0xFF;
+        const int mn = (unpack_scales_q45_K(scales, ksc + 2) >> sh8) & 0xFF;
+        const float2 dm = __half22float2(bxi->dm);
+        const float d_sub = dm.x * (float) sc;
+        const float m_sub = dm.y * (float) mn;
+
+        const float amax = fmaxf(fabsf(m_sub), fabsf(31.0f * d_sub - m_sub));
+        uint32_t e;
+        const float inv_s = mmq_mxfp8_scale_inv(amax, e);
+        const half2 d_s_h2 = __float2half2_rn( d_sub * inv_s);
+        const half2 m_s_h2 = __float2half2_rn(-m_sub * inv_s);
+
+        uint32_t out[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t ql = (get_int_b4(bxi->qs, 8 * c + k) >> sh4) & 0x0F0F0F0Fu;
+            const uint32_t qh = ((get_int_b4(bxi->qh, k) >> sb) << 4) & 0x10101010u;
+            out[k] = mmq_mxfp8_u8x4_to_e4m3x4(ql | qh, d_s_h2, m_s_h2, c1024);
+        }
+
+        uint32_t * dst_row = x_qs + i * sram_stride + 8 * sb;
+        *(uint4 *) (dst_row + 0) = make_uint4(out[0], out[1], out[2], out[3]);
+        *(uint4 *) (dst_row + 4) = make_uint4(out[4], out[5], out[6], out[7]);
+        x_sc[i * sram_stride + sb] = e;
+    }
+#else
+    GGML_UNUSED_VARS(x, x_gate, x_tile, kbx0, i_max, stride);
+#endif // defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+}
+
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q6_K_mxfp8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+#if defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int threads_per_row = 8;
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    uint32_t * x_qs = (uint32_t *) x_tile;
+    uint32_t * x_sc = x_qs + 2 * MMQ_TILE_NE_K;
+
+    const int sb          = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
+    const int h           = sb >> 2;
+    const int s2          = sb & 3;
+    const int ql_base     = 16 * h + 8 * (s2 & 1);
+    const int ql_shift    = (s2 >= 2) ? 4 : 0;
+    const int qh_base     = 8 * h;
+    const int qh_shift    = 2 * s2;
+    const half2 c1056     = __float2half2_rn(1056.0f); // 1024 + 32 bias for signed q6 - 32
+    const half2 czero     = __float2half2_rn(0.0f);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + row_in_warp;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_q6_K * bxi = ggml_cuda_mmq_x_row<block_q6_K, has_fusion>(x, x_gate, kbx0, i, stride);
+        const float d  = __half2float(bxi->d);
+        const float d0 = d * (float) bxi->scales[2 * sb + 0];
+        const float d1 = d * (float) bxi->scales[2 * sb + 1];
+
+        const float amax = 32.0f * fmaxf(fabsf(d0), fabsf(d1));
+        uint32_t e;
+        const float inv_s  = mmq_mxfp8_scale_inv(amax, e);
+        const half2 d0_h2  = __float2half2_rn(d0 * inv_s);
+        const half2 d1_h2  = __float2half2_rn(d1 * inv_s);
+
+        uint32_t out[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t ql = (get_int_b2(bxi->ql, ql_base + k) >> ql_shift) & 0x0F0F0F0Fu;
+            const uint32_t qh = ((get_int_b2(bxi->qh, qh_base + k) >> qh_shift) << 4) & 0x30303030u;
+            out[k] = mmq_mxfp8_u8x4_to_e4m3x4(ql | qh, k < 4 ? d0_h2 : d1_h2, czero, c1056);
+        }
+
+        uint32_t * dst_row = x_qs + i * sram_stride + 8 * sb;
+        *(uint4 *) (dst_row + 0) = make_uint4(out[0], out[1], out[2], out[3]);
+        *(uint4 *) (dst_row + 4) = make_uint4(out[4], out[5], out[6], out[7]);
+        x_sc[i * sram_stride + sb] = e;
+    }
+#else
+    GGML_UNUSED_VARS(x, x_gate, x_tile, kbx0, i_max, stride);
+#endif // defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+}
+
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq3_s_mxfp8(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+#if defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_CUDA_MMQ_PREC_MXFP8);
+    constexpr int threads_per_row = 8;
+    constexpr int nrows           = warp_size / threads_per_row;
+
+    uint32_t * x_qs = (uint32_t *) x_tile;
+    uint32_t * x_sc = x_qs + 2 * MMQ_TILE_NE_K;
+
+    const int sb          = threadIdx.x % threads_per_row;
+    const int row_in_warp = threadIdx.x / threads_per_row;
+    const half2 c1152     = __float2half2_rn(1152.0f); // 1024 + 128 bias for signed i8 ^ 0x80
+    const half2 czero     = __float2half2_rn(0.0f);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows * nwarps) {
+        int i = i0 + threadIdx.y * nrows + row_in_warp;
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq3_s * bxi = ggml_cuda_mmq_x_row<block_iq3_s, has_fusion>(x, x_gate, kbx0, i, stride);
+        const int2 qs_packed = make_int2(get_int_b2(bxi->qs, 2 * sb + 0), get_int_b2(bxi->qs, 2 * sb + 1));
+        const uint8_t * qs   = (const uint8_t *) &qs_packed;
+        const int qh         = bxi->qh[sb];
+        const int signs_32   = get_int_b2(bxi->signs, sb);
+        const uint8_t * signs_8 = (const uint8_t *) &signs_32;
+
+        const int ls      = 1 + 2 * ((bxi->scales[sb / 2] >> (((2 * sb) << 1) & 0x04)) & 0x0F);
+        const float d_sub = __half2float(bxi->d) * (float) ls;
+        const float amax  = 15.0f * fabsf(d_sub);
+        uint32_t e;
+        const float inv_s = mmq_mxfp8_scale_inv(amax, e);
+        const half2 d_h2  = __float2half2_rn(d_sub * inv_s);
+
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < QR3_S; ++l) {
+            const int2 grid_pos = make_int2(
+                iq3s_grid[qs[2 * l + 0] | ((qh << (8 - 2 * l)) & 0x100)],
+                iq3s_grid[qs[2 * l + 1] | ((qh << (7 - 2 * l)) & 0x100)]);
+
+            const int signs0 = __vcmpne4(((signs_8[l] & 0x03) << 7) | ((signs_8[l] & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_8[l] & 0x30) << 3) | ((signs_8[l] & 0xC0) << 17), 0x00000000);
+
+            const uint32_t gl = (uint32_t) __vsub4(grid_pos.x ^ signs0, signs0) ^ 0x80808080u;
+            const uint32_t gh = (uint32_t) __vsub4(grid_pos.y ^ signs1, signs1) ^ 0x80808080u;
+
+            out[2 * l + 0] = mmq_mxfp8_u8x4_to_e4m3x4(gl, d_h2, czero, c1152);
+            out[2 * l + 1] = mmq_mxfp8_u8x4_to_e4m3x4(gh, d_h2, czero, c1152);
+        }
+
+        uint32_t * dst_row = x_qs + i * sram_stride + 8 * sb;
+        *(uint4 *) (dst_row + 0) = make_uint4(out[0], out[1], out[2], out[3]);
+        *(uint4 *) (dst_row + 4) = make_uint4(out[4], out[5], out[6], out[7]);
+        x_sc[i * sram_stride + sb] = e;
+    }
+#else
+    GGML_UNUSED_VARS(x, x_gate, x_tile, kbx0, i_max, stride);
+#endif // defined(BLACKWELL_MMA_AVAILABLE) && defined(FP8_AVAILABLE)
 }

@@ -1927,9 +1927,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
-        if (n_outputs == n_tokens && n_tokens > 0) {
-            ggml_prec_set_src(res, GGML_PREC_Q8, 1);
-        }
+    }
+    if (n_outputs == n_tokens && n_tokens > 0 &&
+            (w->type == GGML_TYPE_NVFP4 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+             w->type == GGML_TYPE_Q6_K  || w->type == GGML_TYPE_IQ3_S)) {
+        ggml_prec_set_src(res, GGML_PREC_Q8, 1);
     }
 
     prec_policy.apply(res, w);
@@ -1995,9 +1997,11 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
 void llm_graph_context::set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const {
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
-        if (n_outputs == n_tokens && n_tokens > 0) {
-            ggml_prec_set_src(res, GGML_PREC_Q8, 1);
-        }
+    }
+    if (n_outputs == n_tokens && n_tokens > 0 &&
+            (w->type == GGML_TYPE_NVFP4 || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+             w->type == GGML_TYPE_Q6_K  || w->type == GGML_TYPE_IQ3_S)) {
+        ggml_prec_set_src(res, GGML_PREC_Q8, 1);
     }
 
     // after the NVFP4 default, so that the policy can request a higher precision
