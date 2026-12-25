@@ -1327,6 +1327,18 @@ namespace ggml_cuda_mma {
 #endif // BLACKWELL_MMA_AVAILABLE
     }
 
+    static __device__ __forceinline__ void mma_f16_f32_m16n8k8(float d[4], const uint32_t a[2], const uint32_t b) {
+#ifdef TURING_MMA_AVAILABLE
+        asm volatile(
+            "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(b));
+#else
+        GGML_UNUSED_VARS(d, a, b);
+        NO_DEVICE_CODE;
+#endif // TURING_MMA_AVAILABLE
+    }
+
     static __device__ __forceinline__ void mma(
             tile<16, 8, float> & D, const tile<16, 8, half2> & A, const tile<8, 8, half2> & B) {
 #ifdef TURING_MMA_AVAILABLE

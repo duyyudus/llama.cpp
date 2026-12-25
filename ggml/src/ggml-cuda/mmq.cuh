@@ -269,7 +269,15 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
-    constexpr bool double_buf_y = ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1) == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8;
+#ifdef CP_ASYNC_AVAILABLE
+    constexpr ggml_cuda_mmq_sram_layout sram_layout = ggml_cuda_mmq_get_sram_layout(type, J, fallback, prec_src1);
+    constexpr int K_vram_cfg                        = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
+    constexpr bool double_buf_y  = ggml_cuda_mmq_use_double_buf_y(sram_layout, K_vram_cfg);
+    constexpr bool prefetch_rx   = ggml_cuda_mmq_use_raw_x_prefetch(type, sram_layout, K_vram_cfg);
+#else
+    constexpr bool double_buf_y  = false;
+    constexpr bool prefetch_rx   = false;
+#endif // CP_ASYNC_AVAILABLE
     constexpr int  tile_y_stride = GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
     int * tile_y   = data_mul_mat_q + J;
     int * tile_y_1 = tile_y + tile_y_stride;
@@ -292,7 +300,86 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
 #ifdef CP_ASYNC_AVAILABLE
-    if constexpr (double_buf_y) {
+    if constexpr (prefetch_rx) {
+        using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
+        static_assert(sizeof(block_t) % 16 == 0, "raw_x prefetch needs 16-byte aligned blocks");
+        constexpr int row_int4   = sizeof(block_t) / 16;
+        constexpr int n_int4_y   = (J * MMQ_TILE_Y_K) / 4;
+        constexpr int sram_x_len = I * ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
+        constexpr ggml_cuda_mmq_load_tiles_t load_tiles_smem = ggml_cuda_mmq_get_load_tiles<type, J, false, prec_src1, false>();
+
+        char * raw_x = (char *) (tile_x + sram_x_len);
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+        const int lane_in_row = threadIdx.x & 15;
+        const int row_in_warp = threadIdx.x >> 4;
+        const unsigned int tile_y_0_s = ggml_cuda_cvta_generic_to_shared(tile_y);
+        const unsigned int tile_y_1_s = ggml_cuda_cvta_generic_to_shared(tile_y_1);
+        const unsigned int raw_x_s    = ggml_cuda_cvta_generic_to_shared(raw_x);
+
+        auto prefetch_tile_y = [&](const unsigned int dst_s, const int * __restrict__ src_y) {
+#pragma unroll
+            for (int l0 = 0; l0 < n_int4_y; l0 += nwarps * warp_size) {
+                const int idx = l0 + tid;
+                if (idx < n_int4_y) {
+                    cp_async_cg_16<128>(dst_s + idx * 16, src_y + idx * 4);
+                }
+            }
+        };
+
+        auto prefetch_raw_x = [&](const int kb0_cur) {
+            if (lane_in_row < row_int4) {
+#pragma unroll
+                for (int i0 = 0; i0 < I; i0 += 2 * nwarps) {
+                    const int i  = i0 + threadIdx.y * 2 + row_in_warp;
+                    const int ii = fallback ? min(i, tile_x_i_max) : i;
+                    const block_t * src = ggml_cuda_mmq_x_row<block_t, has_fusion>(x, x_gate, offset_x + kb0_cur, ii, stride_row_x);
+                    cp_async_cg_16<128>(raw_x_s + i * sizeof(block_t) + lane_in_row * 16,
+                                        (const char *) src + lane_in_row * 16);
+                }
+            }
+        };
+
+        if (kb0_start < kb0_stop) {
+            prefetch_raw_x(kb0_start);
+            prefetch_tile_y(tile_y_0_s, y + ncols_y * (kb0_start * qk / ne_block) * sz);
+            cp_async_commit_group();
+        }
+
+        for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+            const bool has_next = kb0 + blocks_per_iter < kb0_stop;
+
+            cp_async_wait_group<0>();
+            __syncthreads();
+
+            prefetch_tile_y(tile_y_1_s, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
+            cp_async_commit_group();
+
+            load_tiles_smem(raw_x, nullptr, tile_x, 0, I - 1, 1);
+            __syncthreads();
+
+            if (has_next) {
+                prefetch_raw_x(kb0 + blocks_per_iter);
+                cp_async_commit_group();
+            }
+
+            vec_dot(tile_x, tile_y, sum, 0);
+
+            if (has_next) {
+                cp_async_wait_group<1>();
+            } else {
+                cp_async_wait_group<0>();
+            }
+            __syncthreads();
+
+            if (has_next) {
+                prefetch_tile_y(tile_y_0_s, y + ncols_y * (((kb0 + blocks_per_iter) * qk / ne_block) * sz));
+                cp_async_commit_group();
+            }
+
+            vec_dot(tile_x, tile_y_1, sum, MMQ_TILE_NE_K);
+        }
+        __syncthreads();
+    } else if constexpr (double_buf_y) {
         constexpr int n_int4 = (J * MMQ_TILE_Y_K) / 4;
         const int tid = threadIdx.y * warp_size + threadIdx.x;
         const unsigned int tile_y_0_s = ggml_cuda_cvta_generic_to_shared(tile_y);

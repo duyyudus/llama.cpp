@@ -311,7 +311,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q4_1 * bxi = (const block_q4_1 *) x + kbx0 + i*stride + kbxd;
 
+#ifdef TURING_MMA_AVAILABLE
+        float * x_d = (float *) x_dm;
+        half  * x_m = (half  *) (x_qs + 2*MMQ_TILE_NE_K + 8);
+        x_d[i*sram_stride + kbxd]     = __low2float(bxi->dm);
+        x_m[i*(2*sram_stride) + kbxd] = __high2half(bxi->dm);
+#else
         x_dm[i*sram_stride + kbxd] = bxi->dm;
+#endif // TURING_MMA_AVAILABLE
     }
 }
 
@@ -444,8 +451,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_q5_1 * bxi = (const block_q5_1 *) x + kbx0 + i*stride + kbxd;
 
+#ifdef TURING_MMA_AVAILABLE
+        float * x_d = (float *) x_dm;
+        half  * x_m = (half  *) (x_qs + 2*MMQ_TILE_NE_K + 8);
+        x_d[i*sram_stride + kbxd]     = __low2float(bxi->dm);
+        x_m[i*(2*sram_stride) + kbxd] = __high2half(bxi->dm);
+#else
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_dm[i*sram_stride + kbxd + (staggered ? (i/8)%4 : 0)] = bxi->dm;
+#endif // TURING_MMA_AVAILABLE
     }
 }
 
@@ -790,12 +804,31 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             const int  m32 = unpack_scales_q45_K(scales, ksc + 2);
 
             const uint8_t * sc8 = (const uint8_t *) &sc32;
+#ifndef TURING_MMA_AVAILABLE
             const uint8_t *  m8 = (const uint8_t *)  &m32;
+#endif // TURING_MMA_AVAILABLE
 
             constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
             const int pad_off = staggered ? (i/8)%4 : 0;
 
-#ifdef FAST_FP16_AVAILABLE
+#ifdef TURING_MMA_AVAILABLE
+            float * x_d  = (float *) x_dm;
+            half2 * x_m2 = (half2 *) (x_qs + 2*MMQ_TILE_NE_K + 8);
+            const float d_lo = __low2float(bxi->dm);
+            const half2 neg_dmin = __half2half2(__hneg(__high2half(bxi->dm)));
+            const half2 bias_h = __floats2half2_rn(1024.0f, 1024.0f);
+            const uint32_t m01_u = __byte_perm(m32, 0x6400, 0x5150);
+            const uint32_t m23_u = __byte_perm(m32, 0x6400, 0x5352);
+            const half2 m01 = __hsub2(*reinterpret_cast<const half2 *>(&m01_u), bias_h);
+            const half2 m23 = __hsub2(*reinterpret_cast<const half2 *>(&m23_u), bias_h);
+            x_m2[i*sram_stride + 2*ksc + 0] = __hmul2(neg_dmin, m01);
+            x_m2[i*sram_stride + 2*ksc + 1] = __hmul2(neg_dmin, m23);
+#pragma unroll
+            for (int l = 0; l < int(sizeof(int)); ++l) {
+                x_d[i*sram_stride + sizeof(int)*ksc + l] = d_lo * float(sc8[l]);
+            }
+            GGML_UNUSED(pad_off);
+#elif defined(FAST_FP16_AVAILABLE)
             const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
 
 #pragma unroll
@@ -809,7 +842,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             for (int l = 0; l < int(sizeof(int)); ++l) {
                 x_dm[i*sram_stride + sizeof(int)*ksc + l + pad_off] = make_half2(dm.x*sc8[l], -dm.y*m8[l]);
             }
-#endif // FAST_FP16_AVAILABLE
+#endif // TURING_MMA_AVAILABLE
         }
     }
 }
@@ -880,12 +913,31 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             const int  m32 = unpack_scales_q45_K(scales, ksc + 2);
 
             const uint8_t * sc8 = (const uint8_t *) &sc32;
+#ifndef TURING_MMA_AVAILABLE
             const uint8_t *  m8 = (const uint8_t *)  &m32;
+#endif // TURING_MMA_AVAILABLE
 
             constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
             const int pad_off = staggered ? (i/8)%4 : 0;
 
-#ifdef FAST_FP16_AVAILABLE
+#ifdef TURING_MMA_AVAILABLE
+            float * x_d  = (float *) x_dm;
+            half2 * x_m2 = (half2 *) (x_qs + 2*MMQ_TILE_NE_K + 8);
+            const float d_lo = __low2float(bxi->dm);
+            const half2 neg_dmin = __half2half2(__hneg(__high2half(bxi->dm)));
+            const half2 bias_h = __floats2half2_rn(1024.0f, 1024.0f);
+            const uint32_t m01_u = __byte_perm(m32, 0x6400, 0x5150);
+            const uint32_t m23_u = __byte_perm(m32, 0x6400, 0x5352);
+            const half2 m01 = __hsub2(*reinterpret_cast<const half2 *>(&m01_u), bias_h);
+            const half2 m23 = __hsub2(*reinterpret_cast<const half2 *>(&m23_u), bias_h);
+            x_m2[i*sram_stride + 2*ksc + 0] = __hmul2(neg_dmin, m01);
+            x_m2[i*sram_stride + 2*ksc + 1] = __hmul2(neg_dmin, m23);
+#pragma unroll
+            for (int l = 0; l < int(sizeof(int)); ++l) {
+                x_d[i*sram_stride + sizeof(int)*ksc + l] = d_lo * float(sc8[l]);
+            }
+            GGML_UNUSED(pad_off);
+#elif defined(FAST_FP16_AVAILABLE)
             const half2 dm = bxi->dm * make_half2(1.0f, -1.0f);
 
 #pragma unroll
@@ -899,7 +951,7 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
             for (int l = 0; l < int(sizeof(int)); ++l) {
                 x_dm[i*sram_stride + sizeof(int)*ksc + l + pad_off] = make_half2(dm.x*sc8[l], -dm.y*m8[l]);
             }
-#endif // FAST_FP16_AVAILABLE
+#endif // TURING_MMA_AVAILABLE
         }
     }
 }
@@ -1021,8 +1073,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const float  d1q   = __half2float(bxi->d) * (((qh >> 11) & 0x0E) + 1);
         const float  delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f*IQ1S_DELTA/0x8000);
 
+#ifdef TURING_MMA_AVAILABLE
+        float * x_d = (float *) x_ds;
+        half  * x_m = (half  *) (x_qs + 2*MMQ_TILE_NE_K + 8);
+        x_d[i*sram_stride + kqsx]     = d1q;
+        x_m[i*(2*sram_stride) + kqsx] = __float2half(d1q*delta);
+#else
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_ds[i*sram_stride + kqsx + (staggered ? (i/8)%4 : 0)] = make_half2(d1q, d1q*delta);
+#endif // TURING_MMA_AVAILABLE
     }
 }
 

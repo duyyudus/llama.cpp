@@ -334,12 +334,36 @@ struct mmq_args {
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
 };
 
+static constexpr __host__ __device__ bool ggml_cuda_mmq_use_double_buf_y(const ggml_cuda_mmq_sram_layout sram_layout, const int K_vram) {
+    return K_vram == MMQ_ITER_K &&
+        sram_layout != GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_0 &&
+        sram_layout != GGML_CUDA_MMQ_SRAM_LAYOUT_Q4_1 &&
+        sram_layout != GGML_CUDA_MMQ_SRAM_LAYOUT_FP4;
+}
+
+static constexpr __host__ __device__ bool ggml_cuda_mmq_use_raw_x_prefetch(
+        const ggml_type type, const ggml_cuda_mmq_sram_layout sram_layout, const int K_vram) {
+    return (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) &&
+        K_vram == MMQ_ITER_K &&
+        (sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1 || sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8);
+}
+
+static constexpr __host__ __device__ size_t ggml_cuda_mmq_raw_x_block_bytes(const ggml_type type) {
+    return type == GGML_TYPE_Q4_K ? sizeof(block_q4_K) :
+           type == GGML_TYPE_Q5_K ? sizeof(block_q5_K) : 0;
+}
+
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
     const size_t nbs_ids  = config.J*sizeof(int);
     const size_t nbs_x    = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y    = config.J * (sizeof(block_q8_1_mmq));
-    const size_t n_tile_y = config.sram_layout == GGML_CUDA_MMQ_SRAM_LAYOUT_MXFP8 ? 2 : 1;
-    return nbs_ids + nbs_x + n_tile_y * GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const bool   has_cp   = GGML_CUDA_CC_IS_NVIDIA(cc) &&
+        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+    const bool   dbuf_y   = has_cp && ggml_cuda_mmq_use_double_buf_y(config.sram_layout, config.K_vram);
+    const bool   raw_x    = has_cp && ggml_cuda_mmq_use_raw_x_prefetch(config.type, config.sram_layout, config.K_vram);
+    const size_t n_tile_y = dbuf_y ? 2 : 1;
+    const size_t nbs_raw  = raw_x ? size_t(config.I) * ggml_cuda_mmq_raw_x_block_bytes(config.type) : 0;
+    return nbs_ids + nbs_x + n_tile_y * GGML_PAD(nbs_y, config.nthreads*sizeof(int)) + nbs_raw;
 }
 
 template <ggml_type type, ggml_prec prec_src1>

@@ -396,16 +396,18 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int sram_stride   = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
     constexpr int rows_per_warp = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, GGML_PREC_Q8);
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
+    static_assert(sram_stride >= 2*MMQ_TILE_NE_K + 12, "Q8_1 MMA layout needs room for float d and half m");
 
     y += (threadIdx.y % ntx) * (tile_C::J*MMQ_TILE_Y_K);
 
     const int   * x_qs = (const int   *) x;
-    const half2 * x_dm = (const half2 *) x_qs + 2*MMQ_TILE_NE_K;
+    const float * x_d  = (const float *) (x_qs + 2*MMQ_TILE_NE_K);
+    const half  * x_m  = (const half  *) (x_qs + 2*MMQ_TILE_NE_K + 8);
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_dm = (const half2 *) y;
 
-    tile_A   A[ntx][MMQ_TILE_NE_K/QI8_1];
-    float2 dmA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_1];
+    tile_A A[ntx][MMQ_TILE_NE_K/QI8_1];
+    float dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_1];
 
     const int i0 = (threadIdx.y/ntx)*rows_per_warp;
 
@@ -426,7 +428,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
                 const int k0 = k00 + k01;
 
-                dmA[n][l][k01/QI8_1] = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+                dA[n][l][k01/QI8_1] = x_d[i*sram_stride + k0/QI8_1];
             }
         }
     }
@@ -435,8 +437,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
-            tile_B   B;
-            float2 dsB[tile_C::ne/2];
+            tile_B B;
+            float dB[tile_C::ne/2];
 
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
 
@@ -444,7 +446,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
 
-                dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                dB[l] = __low2float(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
             }
 
 #pragma unroll
@@ -454,10 +456,36 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].x*dsB[l%2].x*C.x[l];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].y*dsB[l%2].y;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dA[n][l/2][k01/QI8_1]*dB[l%2]*C.x[l];
                 }
             }
+        }
+    }
+
+    // Accumulate x_m * y_s over the 4 sub-blocks using FP16->FP32 tensor core MMA.
+    const int col_pair = (threadIdx.x & 1) * 2;
+    const uint32_t active_mask = (threadIdx.x & 2) ? 0u : 0xFFFFFFFFu;
+    uint32_t mA[ntx][2];
+#pragma unroll
+    for (int n = 0; n < ntx; ++n) {
+        const int r0 = i0 + n*tile_A::I + 0 + threadIdx.x/4;
+        const int r1 = i0 + n*tile_A::I + 8 + threadIdx.x/4;
+        const int mk = k00/QI8_1 + col_pair;
+        mA[n][0] = (*reinterpret_cast<const uint32_t *>(x_m + r0*(2*sram_stride) + mk)) & active_mask;
+        mA[n][1] = (*reinterpret_cast<const uint32_t *>(x_m + r1*(2*sram_stride) + mk)) & active_mask;
+    }
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        const int j = j0 + threadIdx.x/4;
+        const uint2 y_pair = *reinterpret_cast<const uint2 *>(y_dm + j*MMQ_TILE_Y_K + col_pair);
+        const half2 * h2 = reinterpret_cast<const half2 *>(&y_pair);
+        const half2 sb2 = __highs2half2(h2[0], h2[1]);
+        const uint32_t sB = (*reinterpret_cast<const uint32_t *>(&sb2)) & active_mask;
+
+#pragma unroll
+        for (int n = 0; n < ntx; ++n) {
+            mma_f16_f32_m16n8k8(sum + (j0/tile_C::J + n)*tile_C::ne, mA[n], sB);
         }
     }
 #else
