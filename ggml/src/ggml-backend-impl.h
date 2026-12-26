@@ -114,6 +114,13 @@ extern "C" {
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
 
+    struct ggml_backend_meta_sched_pins;
+    GGML_API struct ggml_backend_meta_sched_pins * ggml_backend_meta_sched_pins_new  (void);
+    GGML_API void                                  ggml_backend_meta_sched_pins_free (struct ggml_backend_meta_sched_pins * pins);
+    GGML_API void                                  ggml_backend_meta_sched_pin       (struct ggml_backend_meta_sched_pins * pins, const struct ggml_cgraph * cgraph);
+    GGML_API void                                  ggml_backend_meta_sched_unpin     (struct ggml_backend_meta_sched_pins * pins);
+    GGML_API bool                                  ggml_backend_meta_sched_pins_valid(const struct ggml_backend_meta_sched_pins * pins);
+
     //
     // Backend (stream)
     //

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
@@ -355,7 +356,8 @@ bool ggml_backend_buft_is_meta(ggml_backend_buffer_type_t buft) {
 }
 
 static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_backend_dev_t dev) {
-    static std::map<ggml_backend_dev_t, struct ggml_backend_buffer_type> meta_bufts;
+    static std::vector<std::unique_ptr<ggml_backend_meta_buffer_type_context>> buft_ctxs;
+    static std::map<ggml_backend_dev_t, struct ggml_backend_buffer_type>       meta_bufts;
     GGML_ASSERT(ggml_backend_dev_is_meta(dev));
     {
         auto it = meta_bufts.find(dev);
@@ -370,12 +372,12 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_buffer_type(ggml_
     for (size_t i = 0; i < n_devs; i++) {
         simple_bufts.push_back(ggml_backend_dev_buffer_type(ggml_backend_meta_dev_simple_dev(dev, i)));
     }
-    ggml_backend_meta_buffer_type_context * buft_ctx = new ggml_backend_meta_buffer_type_context(simple_bufts);
+    buft_ctxs.push_back(std::make_unique<ggml_backend_meta_buffer_type_context>(simple_bufts));
 
     struct ggml_backend_buffer_type meta_buft = {
         /*iface  =*/ ggml_backend_meta_buffer_type_iface,
         /*device =*/ dev,
-        /*ctx    =*/ buft_ctx,
+        /*ctx    =*/ buft_ctxs.back().get(),
     };
     auto result = meta_bufts.emplace(dev, meta_buft);
     return &result.first->second;
@@ -422,14 +424,32 @@ struct ggml_backend_meta_simple_tensor_container {
 
 static std::atomic<uint64_t> g_meta_buf_free_gen { 0 };
 
-struct ggml_backend_meta_buffer_context {
+// Shared across a meta buffer, its graph cache entries, and any schedulers pinning its compute slots.
+struct ggml_backend_meta_slot_tracker {
     static constexpr int n_stc_compute = 8;
+
+    std::mutex            mtx; // guards pins updates against slot eviction
+    std::atomic<bool>     alive { true };
+    std::atomic<uint64_t> gen[n_stc_compute];
+    std::atomic<uint32_t> pins[n_stc_compute];
+    std::atomic<uint64_t> last_used[n_stc_compute];
+    std::atomic<uint64_t> tick { 0 };
+
+    ggml_backend_meta_slot_tracker() {
+        for (int i = 0; i < n_stc_compute; i++) {
+            gen[i].store(0, std::memory_order_relaxed);
+            pins[i].store(0, std::memory_order_relaxed);
+            last_used[i].store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+struct ggml_backend_meta_buffer_context {
+    static constexpr int n_stc_compute = ggml_backend_meta_slot_tracker::n_stc_compute;
 
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[n_stc_compute];
-    uint64_t stc_compute_gen[n_stc_compute]       = {};
-    uint64_t stc_compute_last_used[n_stc_compute] = {};
-    uint64_t stc_tick                             = 0;
+    std::shared_ptr<ggml_backend_meta_slot_tracker> tracker;
     int stc_compute_index      = 0;
     int stc_compute_index_next = 0;
     std::vector<ggml_backend_buffer_ptr> bufs;
@@ -446,7 +466,8 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_static,
             std::array<ggml_backend_meta_simple_tensor_container, n_stc_compute> & stc_compute_in,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)) {
+            : stc_static(std::move(stc_static)),
+              tracker(std::make_shared<ggml_backend_meta_slot_tracker>()) {
         for (int i = 0; i < n_stc_compute; i++) {
             stc_compute[i] = std::move(stc_compute_in[i]);
         }
@@ -483,6 +504,10 @@ struct ggml_backend_meta_buffer_context {
 static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+    {
+        std::lock_guard<std::mutex> lock(buf_ctx->tracker->mtx);
+        buf_ctx->tracker->alive.store(false, std::memory_order_release);
+    }
     g_meta_buf_free_gen.fetch_add(1, std::memory_order_relaxed);
     delete buf_ctx;
 }
@@ -1586,10 +1611,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
     if (buf_ctx->stc_static.simple_tensors.find(tensor) != buf_ctx->stc_static.simple_tensors.end()) {
         return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->stc_static, tensor);
     }
+    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
     for (int k = 0; k < ggml_backend_meta_buffer_context::n_stc_compute; k++) {
         if (k != buf_ctx->stc_compute_index) {
             buf_ctx->stc_compute[k].simple_tensors.erase(tensor);
@@ -2098,9 +2123,9 @@ struct ggml_backend_meta_context {
 
     struct cached_graph {
         struct buf_slot_gen {
-            ggml_backend_meta_buffer_context * buf_ctx;
-            int                                slot;
-            uint64_t                           gen;
+            std::shared_ptr<ggml_backend_meta_slot_tracker> tracker;
+            int                                             slot;
+            uint64_t                                        gen;
         };
 
         uint64_t                                uid         = 0;
@@ -2476,33 +2501,192 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+static void ggml_backend_meta_collect_graph_slots(
+        const ggml_cgraph * cgraph,
+        std::map<ggml_backend_buffer_t, uint8_t> & used_buf_slots) {
+    auto mark_tensor_buf = [&](const ggml_tensor * t) {
+        while (t != nullptr) {
+            if (ggml_backend_buffer_is_meta(t->buffer)) {
+                auto & mask = used_buf_slots[t->buffer];
+                const ggml_backend_meta_buffer_context * buf_ctx = (const ggml_backend_meta_buffer_context *) t->buffer->context;
+                if (buf_ctx->stc_static.simple_tensors.find(t) == buf_ctx->stc_static.simple_tensors.end()) {
+                    const int slot = buf_ctx->find_compute_slot(t);
+                    if (slot >= 0) {
+                        mask |= (uint8_t) (1u << slot);
+                    }
+                }
+            }
+            t = t->view_src;
+        }
+    };
+
+    for (int i = 0; i < cgraph->n_leafs; i++) {
+        mark_tensor_buf(cgraph->leafs[i]);
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mark_tensor_buf(node);
+        // The sources also need to be considered: the scheduler can allocate views of them that are not nodes of this graph,
+        //     e.g. the alloc_dep nodes for the weights, which would otherwise never be freed.
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            mark_tensor_buf(node->src[j]);
+        }
+    }
+}
+
+static void ggml_backend_meta_buffer_rotate_next(ggml_backend_meta_buffer_context * buf_ctx, uint8_t protected_mask) {
+    if (buf_ctx->stc_compute_index_next != buf_ctx->stc_compute_index) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(buf_ctx->tracker->mtx);
+    int next = -1;
+    // Prefer LRU unpinned slot; fall back to LRU pinned slot only when all other slots are pinned.
+    for (int pass = 0; pass < 2 && next < 0; pass++) {
+        for (int s = 0; s < ggml_backend_meta_buffer_context::n_stc_compute; s++) {
+            if (s == buf_ctx->stc_compute_index || (protected_mask & (1u << s))) {
+                continue;
+            }
+            if (pass == 0 && buf_ctx->tracker->pins[s].load(std::memory_order_relaxed) > 0) {
+                continue;
+            }
+            if (next < 0 || buf_ctx->tracker->last_used[s].load(std::memory_order_relaxed) <
+                            buf_ctx->tracker->last_used[next].load(std::memory_order_relaxed)) {
+                next = s;
+            }
+        }
+    }
+    if (next >= 0) {
+        buf_ctx->stc_compute_index_next = next;
+        ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[next];
+        for (ggml_context_ptr & ctx : stc.ctxs) {
+            ggml_reset(ctx.get());
+        }
+        stc.simple_tensors.clear();
+        buf_ctx->tracker->pins[next].store(0, std::memory_order_relaxed);
+        buf_ctx->tracker->gen[next].fetch_add(1, std::memory_order_release);
+    }
+}
+
+struct ggml_backend_meta_sched_pins {
+    struct entry {
+        std::shared_ptr<ggml_backend_meta_slot_tracker> tracker;
+        int                                             slot; // -1 for static-only buffer alive check
+        uint64_t                                        gen;
+    };
+
+    std::vector<entry> entries;
+};
+
+struct ggml_backend_meta_sched_pins * ggml_backend_meta_sched_pins_new(void) {
+    return new ggml_backend_meta_sched_pins();
+}
+
+void ggml_backend_meta_sched_unpin(struct ggml_backend_meta_sched_pins * pins) {
+    if (pins == nullptr) {
+        return;
+    }
+    for (const auto & e : pins->entries) {
+        if (e.slot < 0) {
+            continue;
+        }
+        std::lock_guard<std::mutex> lock(e.tracker->mtx);
+        if (e.tracker->gen[e.slot].load(std::memory_order_relaxed) == e.gen &&
+                e.tracker->pins[e.slot].load(std::memory_order_relaxed) > 0) {
+            e.tracker->pins[e.slot].fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    pins->entries.clear();
+}
+
+void ggml_backend_meta_sched_pins_free(struct ggml_backend_meta_sched_pins * pins) {
+    if (pins == nullptr) {
+        return;
+    }
+    ggml_backend_meta_sched_unpin(pins);
+    delete pins;
+}
+
+void ggml_backend_meta_sched_pin(struct ggml_backend_meta_sched_pins * pins, const struct ggml_cgraph * cgraph) {
+    GGML_ASSERT(pins != nullptr);
+    ggml_backend_meta_sched_unpin(pins);
+    if (cgraph == nullptr) {
+        return;
+    }
+
+    std::map<ggml_backend_buffer_t, uint8_t> used_buf_slots;
+    ggml_backend_meta_collect_graph_slots(cgraph, used_buf_slots);
+
+    for (const auto & [buf, slot_mask] : used_buf_slots) {
+        ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+        if (slot_mask == 0) {
+            pins->entries.push_back({ buf_ctx->tracker, -1, 0 });
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(buf_ctx->tracker->mtx);
+            for (int s = 0; s < ggml_backend_meta_buffer_context::n_stc_compute; s++) {
+                if (slot_mask & (1u << s)) {
+                    const uint64_t g = buf_ctx->tracker->gen[s].load(std::memory_order_relaxed);
+                    buf_ctx->tracker->pins[s].fetch_add(1, std::memory_order_relaxed);
+                    buf_ctx->tracker->last_used[s].store(
+                        buf_ctx->tracker->tick.fetch_add(1, std::memory_order_relaxed) + 1,
+                        std::memory_order_relaxed);
+                    pins->entries.push_back({ buf_ctx->tracker, s, g });
+                }
+            }
+        }
+        ggml_backend_meta_buffer_rotate_next(buf_ctx, slot_mask);
+    }
+}
+
+bool ggml_backend_meta_sched_pins_valid(const struct ggml_backend_meta_sched_pins * pins) {
+    if (pins == nullptr) {
+        return true;
+    }
+    for (const auto & e : pins->entries) {
+        if (!e.tracker->alive.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (e.slot >= 0 && e.tracker->gen[e.slot].load(std::memory_order_acquire) != e.gen) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
     const uint64_t cur_free_gen = g_meta_buf_free_gen.load(std::memory_order_relaxed);
+    auto is_entry_valid = [&](const ggml_backend_meta_context::cached_graph & cand) -> bool {
+        if (cand.uid == 0 || cand.free_gen != cur_free_gen) {
+            return false;
+        }
+        for (const auto & bg : cand.buf_gens) {
+            if (!bg.tracker->alive.load(std::memory_order_acquire) ||
+                    bg.tracker->gen[bg.slot].load(std::memory_order_acquire) != bg.gen) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     ggml_backend_meta_context::cached_graph * entry = nullptr;
     if (cgraph->uid != 0) {
         for (auto & cand : backend_ctx->graph_cache) {
-            if (cand.uid != cgraph->uid || cand.n_nodes != cgraph->n_nodes || cand.free_gen != cur_free_gen) {
+            if (cand.uid != cgraph->uid || cand.n_nodes != cgraph->n_nodes || !is_entry_valid(cand)) {
                 continue;
             }
-            bool valid = true;
             for (const auto & bg : cand.buf_gens) {
-                if (bg.buf_ctx->stc_compute_gen[bg.slot] != bg.gen) {
-                    valid = false;
-                    break;
-                }
+                bg.tracker->last_used[bg.slot].store(
+                    bg.tracker->tick.fetch_add(1, std::memory_order_relaxed) + 1,
+                    std::memory_order_relaxed);
             }
-            if (valid) {
-                for (const auto & bg : cand.buf_gens) {
-                    bg.buf_ctx->stc_compute_last_used[bg.slot] = ++bg.buf_ctx->stc_tick;
-                }
-                entry = &cand;
-                entry->last_used = ++backend_ctx->cache_tick;
-                break;
-            }
+            entry = &cand;
+            entry->last_used = ++backend_ctx->cache_tick;
+            break;
         }
     }
 
@@ -2519,70 +2703,50 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     }
 
     if (needs_rebuild) {
-        // pick LRU slot in graph_cache
-        entry = &backend_ctx->graph_cache[0];
+        auto is_entry_pinned = [&](const ggml_backend_meta_context::cached_graph & cand) -> bool {
+            for (const auto & bg : cand.buf_gens) {
+                if (bg.tracker->pins[bg.slot].load(std::memory_order_relaxed) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Pick victim slot in graph_cache: prefer invalid/empty, then unpinned LRU, then pinned LRU.
+        entry = nullptr;
         for (auto & cand : backend_ctx->graph_cache) {
-            if (cand.uid == 0 || cand.last_used < entry->last_used) {
+            if (!is_entry_valid(cand)) {
                 entry = &cand;
+                break;
+            }
+        }
+        for (int pass = 0; pass < 2 && entry == nullptr; pass++) {
+            for (auto & cand : backend_ctx->graph_cache) {
+                if (pass == 0 && is_entry_pinned(cand)) {
+                    continue;
+                }
+                if (entry == nullptr || cand.last_used < entry->last_used) {
+                    entry = &cand;
+                }
             }
         }
         entry->uid = 0;
         entry->buf_gens.clear();
 
         std::map<ggml_backend_buffer_t, uint8_t> used_buf_slots;
-        auto mark_tensor_buf = [&](const ggml_tensor * t) {
-            if (t == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
-                return;
-            }
-            auto & mask = used_buf_slots[t->buffer];
-            const ggml_backend_meta_buffer_context * buf_ctx = (const ggml_backend_meta_buffer_context *) t->buffer->context;
-            if (buf_ctx->stc_static.simple_tensors.find(t) == buf_ctx->stc_static.simple_tensors.end()) {
-                const int slot = buf_ctx->find_compute_slot(t);
-                if (slot >= 0) {
-                    mask |= (uint8_t) (1u << slot);
-                }
-            }
-        };
-        for (int i = 0; i < cgraph->n_leafs; i++) {
-            mark_tensor_buf(cgraph->leafs[i]);
-        }
-        for (int i = 0; i < cgraph->n_nodes; i++) {
-            const ggml_tensor * node = cgraph->nodes[i];
-            mark_tensor_buf(node);
-            // The sources also need to be considered: the scheduler can allocate views of them that are not nodes of this graph,
-            //     e.g. the alloc_dep nodes for the weights, which would otherwise never be freed.
-            for (int j = 0; j < GGML_MAX_SRC; j++) {
-                mark_tensor_buf(node->src[j]);
-            }
-        }
+        ggml_backend_meta_collect_graph_slots(cgraph, used_buf_slots);
         for (const auto & [buf, slot_mask] : used_buf_slots) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
             for (int s = 0; s < ggml_backend_meta_buffer_context::n_stc_compute; s++) {
                 if (slot_mask & (1u << s)) {
-                    buf_ctx->stc_compute_last_used[s] = ++buf_ctx->stc_tick;
-                    entry->buf_gens.push_back({ buf_ctx, s, buf_ctx->stc_compute_gen[s] });
+                    buf_ctx->tracker->last_used[s].store(
+                        buf_ctx->tracker->tick.fetch_add(1, std::memory_order_relaxed) + 1,
+                        std::memory_order_relaxed);
+                    entry->buf_gens.push_back({ buf_ctx->tracker, s, buf_ctx->tracker->gen[s].load(std::memory_order_acquire) });
                 }
             }
-            if (slot_mask != 0 && buf_ctx->stc_compute_index_next == buf_ctx->stc_compute_index) {
-                // pick LRU slot not currently referenced by this graph
-                int next = -1;
-                for (int s = 0; s < ggml_backend_meta_buffer_context::n_stc_compute; s++) {
-                    if (s == buf_ctx->stc_compute_index || (slot_mask & (1u << s))) {
-                        continue;
-                    }
-                    if (next < 0 || buf_ctx->stc_compute_last_used[s] < buf_ctx->stc_compute_last_used[next]) {
-                        next = s;
-                    }
-                }
-                if (next >= 0) {
-                    buf_ctx->stc_compute_index_next = next;
-                    ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[next];
-                    for (ggml_context_ptr & ctx : stc.ctxs) {
-                        ggml_reset(ctx.get());
-                    }
-                    stc.simple_tensors.clear();
-                    buf_ctx->stc_compute_gen[next]++;
-                }
+            if (slot_mask != 0 || !buf_ctx->stc_compute[buf_ctx->stc_compute_index].simple_tensors.empty()) {
+                ggml_backend_meta_buffer_rotate_next(buf_ctx, slot_mask);
             }
         }
         size_t n_subgraphs  = 0;

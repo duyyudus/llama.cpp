@@ -1434,6 +1434,181 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+static ggml_backend_meta_split_state test_meta_split_mirrored(const ggml_tensor * /*tensor*/, void * /*ud*/) {
+    return { GGML_BACKEND_SPLIT_AXIS_MIRRORED, { 0 }, { 1 }, 1 };
+}
+
+static void test_meta_sched_pin_shared_buffer() {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu_dev != nullptr);
+
+    ggml_backend_dev_t simple_devs[2] = { cpu_dev, cpu_dev };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(simple_devs, 2, test_meta_split_mirrored, nullptr);
+    GGML_ASSERT(meta_dev != nullptr);
+
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu_dev, nullptr));
+    GGML_ASSERT(meta_backend && cpu_backend);
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
+    ggml_backend_buffer_type_t cpu_buft  = ggml_backend_dev_buffer_type(cpu_dev);
+
+    // shared static META buffer (analogous to a KV cache shared by two schedulers)
+    ggml_context_ptr ctx_kv(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * kv = ggml_new_tensor_2d(ctx_kv.get(), GGML_TYPE_F32, 16, 4);
+    ggml_backend_buffer_ptr kv_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv.get(), meta_buft));
+    GGML_ASSERT(kv_buf != nullptr);
+
+    std::vector<float> kv_data(16 * 4);
+    for (size_t i = 0; i < kv_data.size(); i++) {
+        kv_data[i] = float(i + 1);
+    }
+    ggml_backend_tensor_set(kv, kv_data.data(), 0, ggml_nbytes(kv));
+
+    ggml_backend_t             backends[2] = { meta_backend.get(), cpu_backend.get() };
+    ggml_backend_buffer_type_t bufts[2]    = { meta_buft, cpu_buft };
+
+    ggml_backend_sched_ptr sched_a(ggml_backend_sched_new(backends, bufts, 2, 32, false, false));
+    ggml_backend_sched_ptr sched_b(ggml_backend_sched_new(backends, bufts, 2, 32, false, false));
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    ggml_tensor * view_a = ggml_view_1d(ctx_a, kv, 16, 0);
+    ggml_tensor * out_a  = ggml_scale(ctx_a, view_a, 2.0f);
+    ggml_set_output(out_a);
+    ggml_build_forward_expand(graph_a, out_a);
+    ggml_backend_sched_set_tensor_backend(sched_a.get(), out_a, meta_backend.get());
+
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> out_buf(16);
+    ggml_backend_tensor_get(out_a, out_buf.data(), 0, ggml_nbytes(out_a));
+    for (int i = 0; i < 16; i++) {
+        GGML_ASSERT(out_buf[i] == 2.0f * kv_data[i]);
+    }
+
+    // Repeatedly rebuild on sched_b (more than n_stc_compute=8 times) while sched_a stays idle.
+    for (int iter = 0; iter < 20; iter++) {
+        const int row = iter % 4;
+        auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+        ggml_tensor * view_b = ggml_view_1d(ctx_b, kv, 16, row * kv->nb[1]);
+        ggml_tensor * out_b  = ggml_scale(ctx_b, view_b, 3.0f);
+        ggml_set_output(out_b);
+        ggml_build_forward_expand(graph_b, out_b);
+
+        ggml_backend_sched_reset(sched_b.get());
+        ggml_backend_sched_set_tensor_backend(sched_b.get(), out_b, meta_backend.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched_b.get(), graph_b) == GGML_STATUS_SUCCESS);
+
+        ggml_backend_tensor_get(out_b, out_buf.data(), 0, ggml_nbytes(out_b));
+        for (int i = 0; i < 16; i++) {
+            GGML_ASSERT(out_buf[i] == 3.0f * kv_data[row * 16 + i]);
+        }
+    }
+
+    // sched_a must remain pinned and reusable without rebuilding or asserting.
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+
+    for (size_t i = 0; i < 16; i++) {
+        kv_data[i] = float(100 + i);
+    }
+    ggml_backend_tensor_set(kv, kv_data.data(), 0, ggml_nbytes(kv));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched_a.get(), graph_a) == GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(out_a, out_buf.data(), 0, ggml_nbytes(out_a));
+    for (int i = 0; i < 16; i++) {
+        GGML_ASSERT(out_buf[i] == 2.0f * kv_data[i]);
+    }
+}
+
+static void test_meta_sched_pin_overflow_and_free() {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    GGML_ASSERT(cpu_dev != nullptr);
+
+    ggml_backend_dev_t simple_devs[2] = { cpu_dev, cpu_dev };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(simple_devs, 2, test_meta_split_mirrored, nullptr);
+    GGML_ASSERT(meta_dev != nullptr);
+
+    ggml_backend_ptr meta_backend(ggml_backend_dev_init(meta_dev, nullptr));
+    ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu_dev, nullptr));
+    GGML_ASSERT(meta_backend && cpu_backend);
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
+    ggml_backend_buffer_type_t cpu_buft  = ggml_backend_dev_buffer_type(cpu_dev);
+
+    ggml_context_ptr ctx_kv(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * kv = ggml_new_tensor_2d(ctx_kv.get(), GGML_TYPE_F32, 16, 4);
+    ggml_backend_buffer_ptr kv_buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx_kv.get(), meta_buft));
+    GGML_ASSERT(kv_buf != nullptr);
+
+    std::vector<float> kv_data(16 * 4, 2.0f);
+    ggml_backend_tensor_set(kv, kv_data.data(), 0, ggml_nbytes(kv));
+
+    ggml_backend_t             backends[2] = { meta_backend.get(), cpu_backend.get() };
+    ggml_backend_buffer_type_t bufts[2]    = { meta_buft, cpu_buft };
+
+    // Allocate more simultaneously live schedulers than n_stc_compute (8) on one shared META buffer.
+    constexpr int n_scheds = 10;
+    std::vector<ggml_backend_sched_ptr>  scheds;
+    std::vector<test_context_with_graph> graphs;
+    std::vector<ggml_tensor *>           outs;
+
+    for (int s = 0; s < n_scheds; s++) {
+        scheds.emplace_back(ggml_backend_sched_new(backends, bufts, 2, 32, false, false));
+        graphs.push_back(make_context());
+        ggml_tensor * view = ggml_view_1d(graphs.back().ctx, kv, 16, (s % 4) * kv->nb[1]);
+        ggml_tensor * out  = ggml_scale(graphs.back().ctx, view, float(s + 1));
+        ggml_set_output(out);
+        ggml_build_forward_expand(graphs.back().graph, out);
+        ggml_backend_sched_set_tensor_backend(scheds.back().get(), out, meta_backend.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(scheds.back().get(), graphs.back().graph));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(scheds.back().get(), graphs.back().graph) == GGML_STATUS_SUCCESS);
+        outs.push_back(out);
+    }
+
+    // Oldest slots were evicted, so their schedulers must report can_reuse == false rather than crashing.
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(scheds[0].get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(scheds[1].get()));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(scheds[n_scheds - 1].get()));
+
+    // Rebuilding the evicted scheduler works cleanly.
+    ggml_backend_sched_reset(scheds[0].get());
+    graphs[0] = make_context();
+    ggml_tensor * view0 = ggml_view_1d(graphs[0].ctx, kv, 16, 0);
+    ggml_tensor * out0  = ggml_scale(graphs[0].ctx, view0, 5.0f);
+    ggml_set_output(out0);
+    ggml_build_forward_expand(graphs[0].graph, out0);
+    ggml_backend_sched_set_tensor_backend(scheds[0].get(), out0, meta_backend.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(scheds[0].get(), graphs[0].graph));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(scheds[0].get(), graphs[0].graph) == GGML_STATUS_SUCCESS);
+
+    std::vector<float> out_buf(16);
+    ggml_backend_tensor_get(out0, out_buf.data(), 0, ggml_nbytes(out0));
+    for (int i = 0; i < 16; i++) {
+        GGML_ASSERT(out_buf[i] == 10.0f);
+    }
+
+    // Freeing the shared META buffer invalidates all pinned schedulers without use-after-free.
+    kv_buf.reset();
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(scheds[0].get()));
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(scheds[n_scheds - 1].get()));
+    for (auto & s : scheds) {
+        ggml_backend_sched_reset(s.get());
+    }
+    scheds.clear();
+
+    // Child scheduler on META keeps its own pin state and frees cleanly.
+    ggml_backend_sched_ptr parent(ggml_backend_sched_new(backends, bufts, 2, 32, false, false));
+    ggml_backend_sched_ptr child(ggml_backend_sched_new_child(parent.get(), backends, bufts, 2, 32, false, false));
+    auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
+    ggml_tensor * out_c = make_scale_graph(ctx_c, graph_c, 64);
+    ggml_backend_sched_set_tensor_backend(child.get(), out_c, meta_backend.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(child.get(), graph_c));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(child.get()));
+    child.reset();
+    parent.reset();
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1455,6 +1630,8 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_meta_sched_pin_shared_buffer", test_meta_sched_pin_shared_buffer);
+    run("test_meta_sched_pin_overflow_and_free", test_meta_sched_pin_overflow_and_free);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);

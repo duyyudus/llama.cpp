@@ -1289,6 +1289,8 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    struct ggml_backend_meta_sched_pins * meta_pins;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2596,6 +2598,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
         }
+        if (sched->meta_pins == NULL && (ggml_backend_is_meta(backends[b]) || ggml_backend_buft_is_meta(sched->bufts[b]))) {
+            sched->meta_pins = ggml_backend_meta_sched_pins_new();
+        }
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
@@ -2616,6 +2621,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
+    ggml_backend_meta_sched_pins_free(sched->meta_pins);
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -2646,6 +2652,9 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
         memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
         sched->is_reset = true;
+    }
+    if (sched->meta_pins != NULL) {
+        ggml_backend_meta_sched_unpin(sched->meta_pins);
     }
     sched->is_alloc = false;
 }
@@ -2706,7 +2715,8 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
 
 bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
-    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
+    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc) &&
+        (sched->meta_pins == NULL || ggml_backend_meta_sched_pins_valid(sched->meta_pins));
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -2721,6 +2731,10 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
+    }
+
+    if (sched->meta_pins != NULL) {
+        ggml_backend_meta_sched_pin(sched->meta_pins, &sched->graph);
     }
 
     sched->is_alloc = true;
